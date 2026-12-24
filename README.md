@@ -22,7 +22,7 @@
 >    - Screen frames and audio can expose **chats, SMS, photos, contacts, notifications, account details, verification codes (OTP), locations, and payment information**.
 >    - **HTTPS / WebRTC transport encryption does NOT hide this data** from OpenAI or any external model provider / cloud service you connect to.
 > 2. **Elevated Action Risks in This Modified Build（本改版移除了客户端安全拦截，风险显著提高）**
->    - Compared with upstream `JuanQuenga/skydive-ios`, this modified build **disables client-side `computer.safety.*` blocking**, **auto-approves `computer.confirm` prompts**, removes tap edge margins, removes 3-action caps and pre-start confirmation prompts, enables Unicode/Chinese clipboard paste and multiline/Return/Tab/hotkey input, and allows launching arbitrary iOS bundle IDs, URLs, and Shortcuts.
+>    - Compared with upstream `JuanQuenga/skydive-ios`, this modified build **disables client-side `computer.safety.*` blocking**, **auto-approves `computer.confirm` prompts**, removes tap edge margins, removes 3-action caps and pre-start confirmation prompts, enables IME-free direct Unicode/Chinese/Emoji keyboard injection (`SkydiveKeyboard.appex`) and multiline/Return/Tab/hotkey input, and allows launching arbitrary iOS bundle IDs, URLs, and Shortcuts.
 >    - Actual harms include **accidental message sending, unauthorized payments or orders, data deletion, unintended account or system-setting changes, prompt injection from untrusted on-screen content (messages, web pages, notifications), credential theft, and runaway actions**.
 >    - **Pausing, disconnecting, or stopping a session cannot undo actions already executed on the phone.** Server-side model/platform policies (such as OpenAI's own backend refusal rules) are outside client control and do not guarantee safety either.
 > 3. **Precautions（使用防护建议）**
@@ -30,7 +30,7 @@
 >    - **Disable sensitive notification previews** on Lock Screen / banners, supervise every session actively, and pause or stop before viewing passwords, verification codes, banking apps, or private conversations.
 >    - Restrict access to your ChatGPT account, Apple signing credentials, and DeviceHub pairing records; **never commit personal configs, tokens, certificates, pairing files, or device identifiers to Git** (keep `Config/Local.xcconfig`, `*.mobiledevicepairing`, `*.p12`, `*.mobileprovision`, and `.env` untracked).
 > 4. **Tested Device Scope（已测与未验证设备范围）**
->    - Basic real-device installation and launch verification for this modified build has only been performed on **iPhone Air / iOS 27.3** (unsigned free-account IPA signed via `iLoader`, paired over external `LocalDevVPN`).
+>    - Real-device verification for this modified build has only been performed on **iPhone Air / iOS 27.3** (unsigned free-account IPA signed via `iLoader` with `SkydiveKeyboard.appex` preserved, paired over external `LocalDevVPN`): verified installation, launch, `SkydiveKeyboard` `127.0.0.1` local insert, and cross-app background MRU `Ctrl+Space` auto-switching from Simplified Chinese Shuangpin + WeChat Input with direct Chinese/English/Emoji insertion.
 >    - **Other iPhone models and iOS versions are unverified.** Upstream DeviceHub / Xcode 27 requirements mandate a physical iPhone running **iOS 27+** with **Developer Mode** enabled; do not assume compatibility with iOS 17–26 or untested iOS 27 builds.
 
 ---
@@ -65,19 +65,18 @@ This fork removes client-side UI/input/confirmation restrictions in `JuanQuenga/
 
 ## Build / 构建方式
 
-### Option A: Cloud Build Unsigned Free-Account IPA (No Mac Required)
+### Option A: Download Pre-Built or Cloud-Build Unsigned Free-Account IPA (No Mac Required)
 
 If you use a **free Apple ID (Personal Team)** that cannot sign Network Extensions (`GlideTunnel`):
 
-1. Open this repository's **Actions** tab and select **Build free-account unsigned IPA** (`.github/workflows/build-free-ipa.yml`).
-2. Click **Run workflow**:
+1. **Quick download**: Grab `Skydive-unlocked-free-unsigned.ipa` and `SHA256SUMS` from this repository's **Releases** page (built with generic `CFBundleIdentifier=com.example.skydive`), **or** build your own custom bundle ID via **Actions → Build free-account unsigned IPA** (`.github/workflows/build-free-ipa.yml`):
    - `bundle_id`: Defaults to `com.example.skydive`. Choose your own reverse-DNS bundle ID, or **reuse the exact bundle ID of your previously installed free-account build** to upgrade in place without losing Keychain sign-in or DeviceHub pairing.
-   - `publish_release`: Keep checked to publish `Skydive-unlocked-free-unsigned.ipa` and `SHA256SUMS` as a GitHub Release (in addition to the workflow artifact).
-3. Download `Skydive-unlocked-free-unsigned.ipa` and sideload/sign it onto your iOS 27 iPhone (for example with `iLoader`, `AltStore`, or `SideStore`).
+   - `publish_release`: Optional toggle to publish the built IPA as a GitHub Release.
+2. Sideload and sign `Skydive-unlocked-free-unsigned.ipa` onto your iOS 27 iPhone (for example with `iLoader`, `AltStore`, or `SideStore`).
    - Do **not** pre-append a Team ID to `BGTaskSchedulerPermittedIdentifiers`; sideloading tools rewrite `CFBundleIdentifier` and `BGTaskSchedulerPermittedIdentifiers` automatically during signing.
-4. Install and connect **LocalDevVPN** (or another local loopback VPN providing `10.7.0.1`) on the iPhone before opening Skydive and starting pairing or sessions.
-5. **Enable the bundled Skydive Keyboard (recommended for Chinese / Shuangpin / Wubi / third-party IMEs)**:
-   - When sideloading with a **free Apple ID**, make sure your signing tool keeps `SkydiveKeyboard.appex` (do not enable "Remove Extensions"; note that each kept `.appex` counts toward Apple's free-account App ID / active bundle quotas). Paid Apple Developer accounts and Xcode sign `SkydiveKeyboard.appex` automatically with no App Group needed.
+3. Install and connect **LocalDevVPN** (or another local loopback VPN providing `10.7.0.1`) on the iPhone before opening Skydive and starting pairing or sessions.
+4. **Enable the bundled Skydive Keyboard (recommended for Chinese / Shuangpin / Wubi / third-party IMEs)**:
+   - When sideloading with a **free Apple ID**, keep `SkydiveKeyboard.appex` enabled (do not strip extensions; verified with `iLoader` on iPhone Air / iOS 27.3 alongside two other dev-signed apps). Paid Apple Developer accounts and Xcode sign `SkydiveKeyboard.appex` automatically with no App Group needed.
    - On the iPhone, open **Settings → General → Keyboard → Keyboards → Add New Keyboard… → Skydive**, then tap **Skydive** and enable **Allow Full Access** (required by iOS so the extension can connect to `127.0.0.1:47891`).
    - Open **Skydive → Settings → Skydive Keyboard** to verify the green `Connected` status and run the one-tap `你好世界 Hello 123` local insert test.
 
