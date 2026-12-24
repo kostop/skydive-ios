@@ -8,7 +8,7 @@ public enum PhoneInputEvent: Sendable, Equatable {
     case modifiedCharacter(Character, PhoneKeyModifiers)
     case key(PhoneKey, PhoneKeyModifiers)
     case button(PhoneButton)
-    case setClipboard(String)
+    case insertText(String)
     case releaseAll
     public enum Phase: Sendable { case began, moved, ended }
 }
@@ -75,30 +75,9 @@ public enum PhoneInputEvent: Sendable, Equatable {
             case let .button(button):
                 try await send(.button(button))
             case let .typeText(text):
-                // Type pure ASCII (including newline/tab) directly over HID so it never depends on pasteboard;
-                // use clipboard + Cmd+V for Unicode / Chinese text, with a brief settle delay before Cmd+V.
-                if text.utf8.allSatisfy({ (32...126).contains($0) || $0 == 10 || $0 == 13 || $0 == 9 }) {
-                    for scalar in text.unicodeScalars {
-                        try check()
-                        if scalar.value == 10 {
-                            try await send(.key(.returnKey, []))
-                        } else if scalar.value == 13 {
-                            continue
-                        } else if scalar.value == 9 {
-                            try await send(.key(.tab, []))
-                        } else {
-                            try await send(.character(Character(scalar)))
-                        }
-                        try await sleep(0.04)
-                    }
-                } else {
-                    try check()
-                    try await send(.setClipboard(text))
-                    try await sleep(0.10)
-                    try check()
-                    try await send(.modifiedCharacter("v", .command))
-                    try await sleep(0.12)
-                }
+                try check()
+                try await send(.insertText(text))
+                try await sleep(0.06)
             case .wait, .finish: throw Failure.invalidAction
             }
             try check()

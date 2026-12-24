@@ -37,6 +37,8 @@ public final class CellUseRuntime {
 
     public func start(at time: Double = ProcessInfo.processInfo.systemUptime) {
         guard runner.snapshot.status == .idle else { return }
+        SkydiveKeyboardBridge.shared.start()
+        SkydiveKeyboardBridge.shared.setSessionActive(true)
         runner.start(at: time)
         publish()
         watchdog = Task { [weak self] in
@@ -117,14 +119,120 @@ public final class CellUseRuntime {
 
     public func updateInputReadiness(_ ready: Bool) { currentInputReady = ready }
 
+    private static var lastSwitchProbeFailureAt: Double = -.infinity
+
     public static func deliver(_ event: PhoneInputEvent, width: Int, height: Int, to session: DeviceSession) async throws {
-        if case let .setClipboard(text) = event {
-            #if canImport(UIKit)
-            UIPasteboard.general.string = text
-            #endif
+        if case let .insertText(text) = event {
+            try await deliverText(text, to: session, bridge: SkydiveKeyboardBridge.shared, allowKeyboardSwitch: true)
             return
         }
         try await session.command(nativeCommand(event, width: width, height: height))
+    }
+
+    public static func deliverText(
+        _ text: String,
+        to session: DeviceSession,
+        bridge: SkydiveKeyboardBridge,
+        allowKeyboardSwitch: Bool = true
+    ) async throws {
+        bridge.start()
+
+        // 1. Fast path: Skydive Keyboard extension is already active on 127.0.0.1.
+        if bridge.isConnected {
+            do {
+                try await bridge.insertText(text)
+                return
+            } catch {
+                // Connection dropped mid-write; fall through to switch/fallback.
+            }
+        }
+
+        // 2. Auto-switch path: cycle keyboards via MRU-aware Ctrl+Space until Skydive Keyboard connects.
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldAttemptSwitch = allowKeyboardSwitch &&
+            (bridge.hasEverConnected || (now - lastSwitchProbeFailureAt) >= 10) &&
+            shouldProbeCustomKeyboard()
+        if shouldAttemptSwitch {
+            if await switchToSkydiveKeyboard(using: session, bridge: bridge) {
+                lastSwitchProbeFailureAt = -.infinity
+                do {
+                    try await bridge.insertText(text)
+                    return
+                } catch {
+                    // Fall through to fallback below.
+                }
+            } else {
+                lastSwitchProbeFailureAt = ProcessInfo.processInfo.systemUptime
+            }
+        }
+
+        // 3. Graceful fallback (e.g. password fields where iOS forbids third-party keyboards,
+        //    or before the user has enabled Skydive Keyboard in iOS Settings).
+        if text.utf8.allSatisfy({ (32...126).contains($0) || $0 == 10 || $0 == 13 || $0 == 9 }) {
+            for scalar in text.unicodeScalars {
+                try Task.checkCancellation()
+                if scalar.value == 10 {
+                    try await session.command(.keyTap(.return, modifiers: []))
+                } else if scalar.value == 13 {
+                    continue
+                } else if scalar.value == 9 {
+                    try await session.command(.keyTap(.tab, modifiers: []))
+                } else {
+                    try await session.command(.keyTap(.character(Character(scalar)), modifiers: []))
+                }
+                try await Task.sleep(for: .milliseconds(35))
+            }
+            return
+        }
+
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+        try await Task.sleep(for: .milliseconds(100))
+        try await session.command(.keyTap(.character("v"), modifiers: [.command]))
+        try await Task.sleep(for: .milliseconds(120))
+    }
+
+    private static func shouldProbeCustomKeyboard() -> Bool {
+        #if canImport(UIKit)
+        if let keyboards = UserDefaults.standard.array(forKey: "AppleKeyboards") as? [String], !keyboards.isEmpty {
+            let mainID = Bundle.main.bundleIdentifier
+            return keyboards.contains { entry in
+                if let mainID, entry.hasPrefix(mainID) { return true }
+                return entry.contains(".keyboard") || entry.localizedCaseInsensitiveContains("skydive")
+            }
+        }
+        #endif
+        return true
+    }
+
+    private static func switchToSkydiveKeyboard(
+        using session: DeviceSession,
+        bridge: SkydiveKeyboardBridge,
+        maxDepth: Int = 5
+    ) async -> Bool {
+        for depth in 1...maxDepth {
+            if Task.isCancelled { return false }
+            if bridge.isConnected { return true }
+            do {
+                try await session.command(.key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
+                if depth > 1 {
+                    for _ in 2...depth {
+                        try await Task.sleep(for: .milliseconds(80))
+                        try await session.command(.key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(60))
+                try await session.command(.key(KeyCommand(key: .space, phase: .release, modifiers: [.control])))
+            } catch {
+                try? await session.command(.releaseAllInput)
+                return false
+            }
+            if await bridge.waitUntilConnected(timeout: .milliseconds(450)) {
+                return true
+            }
+        }
+        return bridge.isConnected
     }
 
     private static func nativeModifiers(_ modifiers: PhoneKeyModifiers) -> KeyModifiers {
@@ -170,7 +278,7 @@ public final class CellUseRuntime {
             case .siri: .siri
             }
             return .buttonTap(deviceButton)
-        case let .setClipboard(text):
+        case let .insertText(text):
             #if canImport(UIKit)
             UIPasteboard.general.string = text
             #endif
@@ -184,6 +292,7 @@ public final class CellUseRuntime {
     private func finishIfNeeded() {
         guard [.completed, .stopped].contains(runner.snapshot.status), !endedNotified else { return }
         endedNotified = true
+        SkydiveKeyboardBridge.shared.setSessionActive(false)
         watchdog?.cancel(); agentTask?.cancel()
         onEnded?()
     }

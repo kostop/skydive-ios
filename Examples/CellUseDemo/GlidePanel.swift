@@ -27,7 +27,7 @@ struct GlidePanel: View {
                         Button(sample) { command = sample }.buttonStyle(.bordered).controlSize(.small)
                     }
                 }
-                Text("Dictate Scroll up or down, Tap followed by a unique visible label, or Type followed by text. Type accepts Chinese and longer text (pasted into the focused field). Skydive keeps screen images on this phone in Local mode.")
+                Text("Dictate Scroll up or down, Tap followed by a unique visible label, or Type followed by text. Type inserts arbitrary Chinese/English Unicode directly via the Skydive Keyboard extension (auto-switched via Ctrl+Space, immune to Shuangpin/third-party IMEs). Skydive keeps screen images on this phone in Local mode.")
             }
             Text("Prepare the target app first. After starting, switch to it within 4 seconds. Return here to stop.")
                 .font(.callout.bold())

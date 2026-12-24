@@ -87,6 +87,23 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
+  SkydiveKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Examples/SkydiveKeyboard
+    configFiles:
+      Debug: Config/Project.xcconfig
+      Release: Config/Project.xcconfig
+    settings:
+      base:
+        INFOPLIST_FILE: Config/Keyboard.plist
+        PRODUCT_BUNDLE_IDENTIFIER: $(PROBE_BUNDLE_ID).keyboard
+        DEVELOPMENT_TEAM: $(PROBE_TEAM)
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
   CellUseDemo:
     type: application
     platform: iOS
@@ -121,6 +138,8 @@ targets:
       - package: CellUse
         product: CellUseTunnel
       - target: SkydiveActivity
+        embed: true
+      - target: SkydiveKeyboard
         embed: true
       - target: GlideTunnel
         embed: true

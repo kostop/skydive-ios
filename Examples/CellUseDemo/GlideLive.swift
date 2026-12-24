@@ -393,6 +393,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     func stop(_ reason: String = "Session ended.", _ end: GlideReport.End = .stopped) {
         guard active else { return }
+        SkydiveKeyboardBridge.shared.setSessionActive(false)
         launcher.cancelLaunch()
         if let audioObserver { NotificationCenter.default.removeObserver(audioObserver) }
         audioObserver = nil
@@ -446,6 +447,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             message = "Connect your iPhone in portrait first."; return
         }
         active = true; message = "Connecting…"; device = session
+        SkydiveKeyboardBridge.shared.start()
+        SkydiveKeyboardBridge.shared.setSessionActive(true)
         frameModel = model
         origin = ProcessInfo.processInfo.systemUptime
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast

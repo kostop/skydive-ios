@@ -35,18 +35,14 @@ import Testing
     }
     #expect(events.isEmpty)
     try await PhoneInputDelivery.deliver(.typeText("Hello 20!"), contextIsValid: { true }, send: { events.append($0) }, sleep: { _ in })
-    #expect(events == Array("Hello 20!").map { .character($0) })
+    #expect(events == [.insertText("Hello 20!")])
 }
 
-@Test @MainActor func multilineAsciiAndUnicodePasteAndShortcutsDeliver() async throws {
-    var asciiEvents: [PhoneInputEvent] = []
-    try await PhoneInputDelivery.deliver(.typeText("hi\n\t"), contextIsValid: { true }, send: { asciiEvents.append($0) }, sleep: { _ in })
-    #expect(asciiEvents == [.character("h"), .character("i"), .key(.returnKey, []), .key(.tab, [])])
-
-    for text in ["helloé", "你好，帮我发微信"] {
+@Test @MainActor func multilineAsciiAndUnicodeInsertAndShortcutsDeliver() async throws {
+    for text in ["hi\n\t", "helloé", "你好，帮我发微信"] {
         var events: [PhoneInputEvent] = []
         try await PhoneInputDelivery.deliver(.typeText(text), contextIsValid: { true }, send: { events.append($0) }, sleep: { _ in })
-        #expect(events == [.setClipboard(text), .modifiedCharacter("v", .command)])
+        #expect(events == [.insertText(text)])
     }
 
     var multiEvents: [PhoneInputEvent] = []
@@ -58,13 +54,13 @@ import Testing
     #expect(keyEvents == [.modifiedCharacter("a", .command)])
 }
 
-@Test @MainActor func changedContextStopsTextWithoutReplayingPrefix() async {
+@Test @MainActor func changedContextStopsRepeatedInputWithoutReplayingPrefix() async {
     var events: [PhoneInputEvent] = []
     do {
-        try await PhoneInputDelivery.deliver(.typeText("abcd"), contextIsValid: { events.count < 2 }, send: { events.append($0) }, sleep: { _ in })
+        try await PhoneInputDelivery.deliver(.key(.delete, modifiers: [], count: 4), contextIsValid: { events.count < 2 }, send: { events.append($0) }, sleep: { _ in })
         Issue.record("Should stop after context changed")
     } catch {}
-    #expect(events == [.character("a"), .character("b"), .releaseAll])
+    #expect(events == [.key(.delete, []), .key(.delete, []), .releaseAll])
 }
 
 @Test @MainActor func cancellationReleasesAnActiveTouch() async {

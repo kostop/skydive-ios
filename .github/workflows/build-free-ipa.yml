@@ -67,6 +67,15 @@ jobs:
               print("BGTaskSchedulerPermittedIdentifiers:", bg_ids)
               assert actual_id == expected_bundle_id, f"unexpected bundle id: {actual_id}"
               assert f"{expected_bundle_id}.probe.*" in bg_ids, f"unexpected BGTask IDs: {bg_ids}"
+
+              kb_plists = [n for n in names if n.endswith("SkydiveKeyboard.appex/Info.plist")]
+              assert len(kb_plists) == 1, f"SkydiveKeyboard.appex missing: {kb_plists}"
+              kb_info = plistlib.loads(z.read(kb_plists[0]))
+              kb_id = kb_info.get("CFBundleIdentifier")
+              kb_attrs = (kb_info.get("NSExtension") or {}).get("NSExtensionAttributes") or {}
+              print("keyboard bundle id:", kb_id, "| RequestsOpenAccess:", kb_attrs.get("RequestsOpenAccess"))
+              assert kb_id == f"{expected_bundle_id}.keyboard", f"unexpected keyboard bundle id: {kb_id}"
+              assert kb_attrs.get("RequestsOpenAccess") is True, "RequestsOpenAccess must be true"
           PY
           cp .build/cell-use-demo-unsigned.ipa Skydive-unlocked-free-unsigned.ipa
           shasum -a 256 Skydive-unlocked-free-unsigned.ipa | tee SHA256SUMS

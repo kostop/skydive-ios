@@ -67,6 +67,171 @@ patch('Rust/DeviceHubFFI/src/protocol.rs',[
 ("                _ = &mut deadline => break 'probe Ok(()),\n",""),
 ('            tokio::time::sleep(Duration::from_secs(1)).await;\n            Ok::<(), PublicFailure>(())','            tokio::time::sleep(Duration::from_millis(65)).await;\n            Ok::<(), PublicFailure>(())'),
 ('                     ControlCommand::ReleaseAllInput)','''                     ControlCommand::HardwareButton(_) | ControlCommand::Rotate(_) | ControlCommand::ReleaseAllInput)'''),
+('''async fn handle_keyboard_intent_with_sink(
+    intent: KeyboardIntent,
+    cleanup: &mut InputCleanupState,
+    sink: &mut impl KeyboardStateSink,
+) -> Result<(), PublicFailure> {
+    let previous = cleanup.pressed_keys.clone();
+    let mut next = previous.clone();
+    match intent {
+        KeyboardIntent::Down { usage, modifiers } => {
+            if next.insert(usage, modifiers).is_some() {
+                return Err(invalid_keyboard_transition());
+            }
+            sink.replace(keyboard_usages(&next)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = next;
+        }
+        KeyboardIntent::Up { usage, modifiers } => {
+            if next.get(&usage) != Some(&modifiers) {
+                return Err(invalid_keyboard_transition());
+            }
+            next.remove(&usage);
+            sink.replace(keyboard_usages(&next)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = next;
+        }
+        KeyboardIntent::CancelAll => {
+            sink.replace(BTreeSet::new())
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys.clear();
+        }
+        KeyboardIntent::Tap { usage, modifiers } => {
+            if next.insert(usage, modifiers).is_some() {
+                return Err(invalid_keyboard_transition());
+            }
+            sink.replace(keyboard_usages(&next)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = next;
+            tokio::time::sleep(INPUT_TAP_HOLD).await;
+            sink.replace(keyboard_usages(&previous)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = previous;
+        }
+    }
+    Ok(())
+}''', '''fn modifier_only_usages(
+    base: &BTreeMap<u16, u8>,
+    modifiers: u8,
+) -> Result<BTreeSet<KeyboardUsage>, PublicFailure> {
+    let mut usages = keyboard_usages(base)?;
+    for bit in 0..8 {
+        if modifiers & (1 << bit) != 0 {
+            usages.insert(
+                KeyboardUsage::new(0xE0 + bit)
+                    .map_err(|error| classify_hid_error(error.into(), "keyboard_input"))?,
+            );
+        }
+    }
+    Ok(usages)
+}
+
+async fn handle_keyboard_intent_with_sink(
+    intent: KeyboardIntent,
+    cleanup: &mut InputCleanupState,
+    sink: &mut impl KeyboardStateSink,
+) -> Result<(), PublicFailure> {
+    const MODIFIER_SETTLE_DOWN: Duration = Duration::from_millis(25);
+    const MODIFIER_SETTLE_UP: Duration = Duration::from_millis(20);
+    const SWITCHER_PULSE_UP: Duration = Duration::from_millis(40);
+    let previous = cleanup.pressed_keys.clone();
+    let mut next = previous.clone();
+    match intent {
+        KeyboardIntent::Down { usage, modifiers } => {
+            // Repeating Ctrl+Space Down while Ctrl+Space is already held pulses Space
+            // up/down while keeping Left Control held, allowing MRU keyboard cycling on iOS.
+            if usage == 0x2C && modifiers == 0x01 && previous.get(&usage) == Some(&modifiers) {
+                let mut without_space = previous.clone();
+                without_space.remove(&usage);
+                sink.replace(modifier_only_usages(&without_space, modifiers)?)
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                tokio::time::sleep(SWITCHER_PULSE_UP).await;
+                sink.replace(keyboard_usages(&previous)?)
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                tokio::time::sleep(INPUT_TAP_HOLD).await;
+                return Ok(());
+            }
+            if next.insert(usage, modifiers).is_some() {
+                return Err(invalid_keyboard_transition());
+            }
+            if modifiers != 0 {
+                let mod_only = modifier_only_usages(&previous, modifiers)?;
+                sink.replace(mod_only)
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                tokio::time::sleep(MODIFIER_SETTLE_DOWN).await;
+            }
+            sink.replace(keyboard_usages(&next)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = next;
+        }
+        KeyboardIntent::Up { usage, modifiers } => {
+            if next.get(&usage) != Some(&modifiers) {
+                return Err(invalid_keyboard_transition());
+            }
+            next.remove(&usage);
+            if modifiers != 0 {
+                let mod_only = modifier_only_usages(&next, modifiers)?;
+                sink.replace(mod_only)
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                tokio::time::sleep(MODIFIER_SETTLE_UP).await;
+            }
+            sink.replace(keyboard_usages(&next)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = next;
+        }
+        KeyboardIntent::CancelAll => {
+            sink.replace(BTreeSet::new())
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys.clear();
+        }
+        KeyboardIntent::Tap { usage, modifiers } => {
+            if next.insert(usage, modifiers).is_some() {
+                return Err(invalid_keyboard_transition());
+            }
+            // Send modifier DOWN before the key edge so iOS UniversalHID registers
+            // Command/Control/Option/Shift before processing the lower usage index.
+            let mod_only = if modifiers != 0 {
+                let set = modifier_only_usages(&previous, modifiers)?;
+                sink.replace(set.clone())
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                tokio::time::sleep(MODIFIER_SETTLE_DOWN).await;
+                Some(set)
+            } else {
+                None
+            };
+            sink.replace(keyboard_usages(&next)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = next;
+            tokio::time::sleep(INPUT_TAP_HOLD).await;
+            if let Some(mod_only) = mod_only {
+                sink.replace(mod_only)
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                tokio::time::sleep(MODIFIER_SETTLE_UP).await;
+            }
+            sink.replace(keyboard_usages(&previous)?)
+                .await
+                .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+            cleanup.pressed_keys = previous;
+        }
+    }
+    Ok(())
+}'''),
 ('    let screenshot = stage(\n        SCREENSHOT_TIMEOUT,','''    read_probe_frame(&mut screenshot_client, emitter).await
 }
 

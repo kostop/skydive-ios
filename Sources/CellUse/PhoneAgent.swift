@@ -23,8 +23,9 @@ public enum PhoneAction: Codable, Sendable, Equatable {
     case multiTap(x: Double, y: Double, count: Int)
     case longPress(x: Double, y: Double, duration: Double)
     case swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double)
-    /// Any non-empty text up to 32768 UTF-8 bytes. ASCII (including newline/tab)
-    /// is typed via HID; Unicode/Chinese text is inserted via clipboard paste.
+    /// Any non-empty Unicode text up to 32768 UTF-8 bytes. Delivered directly
+    /// through the Skydive Keyboard extension when available (immune to active
+    /// Chinese/third-party IMEs), with automatic HID/clipboard fallback.
     case typeText(String)
     case key(PhoneKey, modifiers: PhoneKeyModifiers, count: Int)
     case shortcut(String, modifiers: PhoneKeyModifiers)

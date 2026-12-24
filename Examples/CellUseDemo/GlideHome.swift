@@ -1,5 +1,7 @@
+import CellUseRuntime
 import SwiftUI
 import SafariServices
+import UIKit
 import UniformTypeIdentifiers
 
 private struct ApprovalPage: Identifiable {
@@ -369,6 +371,9 @@ private struct SkydiveSettings: View {
                     Button { destination = .phone } label: {
                         Label("Phone control",systemImage:"iphone")
                     }
+                    NavigationLink { SkydiveKeyboardSetup() } label: {
+                        Label("Skydive Keyboard",systemImage:"keyboard")
+                    }
                     NavigationLink {
                         Form {
                             Section("Set up the Action Button") {
@@ -652,5 +657,61 @@ private struct RunEventRow: View {
                 if let delay = action.queueMs, delay > 0 { Text("Queued for \(delay) ms") }
             }
         }.font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+private struct SkydiveKeyboardSetup: View {
+    @State private var sample = ""
+    @State private var connected = false
+    @State private var status = ""
+
+    var body: some View {
+        Form {
+            Section("Status") {
+                HStack {
+                    Image(systemName: connected ? "checkmark.circle.fill" : "circle.dashed")
+                        .foregroundStyle(connected ? .green : .secondary)
+                    Text(connected ? "Skydive Keyboard connected (127.0.0.1)" : "Waiting for Skydive Keyboard")
+                }
+                if !status.isEmpty {
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section("Enable in iOS Settings") {
+                Text("1. Open Settings → General → Keyboard → Keyboards.")
+                Text("2. Tap Add New Keyboard… and choose Skydive.")
+                Text("3. Tap Skydive and turn on Allow Full Access (required for local 127.0.0.1 loopback).")
+                Text("4. During live or local runs, Skydive automatically switches via Ctrl+Space and inserts Chinese/English Unicode directly.")
+            }
+            Section("Local Test") {
+                TextField("Tap here and switch to Skydive keyboard", text: $sample, axis: .vertical)
+                    .lineLimit(1...4)
+                Button("Insert test text (你好世界 Hello 123)") {
+                    status = "Sending…"
+                    Task {
+                        do {
+                            try await SkydiveKeyboardBridge.shared.insertText("你好世界 Hello 123")
+                            status = "Inserted directly via Skydive Keyboard."
+                        } catch {
+                            status = "Keyboard not active yet. Tap the text field above, switch to Skydive keyboard (🌐), and retry."
+                        }
+                    }
+                }
+                .disabled(!connected)
+                Button("Open iOS Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Skydive Keyboard")
+        .task {
+            SkydiveKeyboardBridge.shared.start()
+            while !Task.isCancelled {
+                connected = SkydiveKeyboardBridge.shared.isConnected
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
     }
 }
