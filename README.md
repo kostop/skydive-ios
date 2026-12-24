@@ -1,121 +1,140 @@
 <div align="center">
-  <img src="Docs/Brand/skydive.webp" width="100%" alt="Skydive for iOS — Control your iPhone by voice">
+  <img src="Docs/Brand/skydive.webp" width="100%" alt="Skydive for iOS — Modified Build">
   <br><br>
   <strong>iOS 27</strong> &nbsp; · &nbsp; Swift 6 &nbsp; · &nbsp; SwiftUI &nbsp; · &nbsp; Metal &nbsp; · &nbsp; WebRTC
   <br><br>
-  <a href="#first-session">First session</a> &nbsp; · &nbsp;
-  <a href="#build-for-iphone">Build for iPhone</a> &nbsp; · &nbsp;
-  <a href="#privacy-and-control">Privacy</a> &nbsp; · &nbsp;
-  <a href="#inside-the-app">Inside the app</a>
+  <a href="#safety-risks--安全风险">Safety Risks / 安全风险</a> &nbsp; · &nbsp;
+  <a href="#what-changed-vs-upstream--改版内容">What Changed</a> &nbsp; · &nbsp;
+  <a href="#build--构建方式">Build</a> &nbsp; · &nbsp;
+  <a href="#first-session">First Session</a> &nbsp; · &nbsp;
+  <a href="#credits">Credits</a>
 </div>
 
 <br>
 
-> **“Open Spotify and go to Your Library.”**<br>
-> **“Keep the music playing and open Calculator.”**
+> [!CAUTION]
+> ## Safety Risks / 安全风险
+>
+> **请先阅读安全风险再安装或使用 / Read carefully before building or running this modified client.**
+>
+> 1. **Phone Data Exposure（手机隐私数据暴露）**
+>    - Starting a live session streams your **entire iPhone screen** (screenshots/video frames) and **microphone audio** directly to **OpenAI / ChatGPT** (and vision-mode experiments send full screenshots and commands to the configured OpenAI API endpoint).
+>    - Screen frames and audio can expose **chats, SMS, photos, contacts, notifications, account details, verification codes (OTP), locations, and payment information**.
+>    - **HTTPS / WebRTC transport encryption does NOT hide this data** from OpenAI or any external model provider / cloud service you connect to.
+> 2. **Elevated Action Risks in This Modified Build（本改版移除了客户端安全拦截，风险显著提高）**
+>    - Compared with upstream `JuanQuenga/skydive-ios`, this modified build **disables client-side `computer.safety.*` blocking**, **auto-approves `computer.confirm` prompts**, removes tap edge margins, removes 3-action caps and pre-start confirmation prompts, enables Unicode/Chinese clipboard paste and multiline/Return/Tab/hotkey input, and allows launching arbitrary iOS bundle IDs, URLs, and Shortcuts.
+>    - Actual harms include **accidental message sending, unauthorized payments or orders, data deletion, unintended account or system-setting changes, prompt injection from untrusted on-screen content (messages, web pages, notifications), credential theft, and runaway actions**.
+>    - **Pausing, disconnecting, or stopping a session cannot undo actions already executed on the phone.** Server-side model/platform policies (such as OpenAI's own backend refusal rules) are outside client control and do not guarantee safety either.
+> 3. **Precautions（使用防护建议）**
+>    - Prefer a **dedicated, non-sensitive test iPhone** rather than a primary device containing banking, work, or private chats.
+>    - **Disable sensitive notification previews** on Lock Screen / banners, supervise every session actively, and pause or stop before viewing passwords, verification codes, banking apps, or private conversations.
+>    - Restrict access to your ChatGPT account, Apple signing credentials, and DeviceHub pairing records; **never commit personal configs, tokens, certificates, pairing files, or device identifiers to Git** (keep `Config/Local.xcconfig`, `*.mobiledevicepairing`, `*.p12`, `*.mobileprovision`, and `.env` untracked).
+> 4. **Tested Device Scope（已测与未验证设备范围）**
+>    - Basic real-device installation and launch verification for this modified build has only been performed on **iPhone Air / iOS 27.3** (unsigned free-account IPA signed via `iLoader`, paired over external `LocalDevVPN`).
+>    - **Other iPhone models and iOS versions are unverified.** Upstream DeviceHub / Xcode 27 requirements mandate a physical iPhone running **iOS 27+** with **Developer Mode** enabled; do not assume compatibility with iOS 17–26 or untested iOS 27 builds.
 
-Skydive lets you talk to your iPhone across apps. It shares the screen and microphone with OpenAI, then translates the assistant’s commands into taps, swipes, typing, and Home presses. Once you’ve installed and paired the app, you can unplug the Mac.
+---
 
 > [!NOTE]
-> **Unofficial iOS client · v0.30.0 · Build 76**<br>
-> This independent project has no affiliation with or endorsement from OpenAI or Apple. It requires a ChatGPT account with Skydive access. The connection is experimental, and service changes can break sign-in or live sessions.
+> **Modified unofficial iOS client · Based on `JuanQuenga/skydive-ios` v0.30.0 (Build 76, commit `1045601`)**
+>
+> This repository is an independent fork/modification of [`JuanQuenga/skydive-ios`](https://github.com/JuanQuenga/skydive-ios) under the Apache License 2.0. It has no affiliation with or endorsement from OpenAI, Apple, or the upstream author. It requires a ChatGPT account with Skydive access, and upstream OpenAI protocol changes can break sign-in or live sessions at any time.
 
-## First session
+## What Changed vs Upstream / 改版内容
 
-| | On your iPhone |
-|:--:|:--|
-| **01** | **Connect ChatGPT.** Approve sign-in on OpenAI’s page. The app saves your session in the iPhone Keychain. |
-| **02** | **Set up phone control.** Keep Wi-Fi on and your phone upright. Allow Local Network access and the local VPN. If prompted, follow the pairing instructions below. |
-| **03** | **Start session.** Confirm sharing and allow the microphone. Wait for **Listening**, then say *“Open Calculator and tap seven.”* |
-| **04** | **Check the result.** Tap the Live Activity to return to Skydive. Choose **Pause** to take a break or **Stop session** to finish. |
+This fork removes client-side UI/input/confirmation restrictions in `JuanQuenga/skydive-ios` (`10456012c84261a648005dc594c07bde4c5a5370`) while keeping crash/malformed-input checks and the listening-screen self-tap guard so Skydive does not accidentally tap its own Stop/Pause buttons.
 
-<details>
-<summary><strong>Pair this iPhone for the first time</strong></summary>
+### Summary of Client-Side Modifications (16 source/test files)
 
-In **Settings → Phone control**, tap **Start pairing**. Wait for six digits to appear before leaving Skydive. Open the iPhone’s **Settings → Privacy & Security → Developer Mode**, select **Skydive**, and enter the code. Keep it private.
+| Area | Files | Changes |
+|---|---|---|
+| **Core Action & Input Protocol** | `Sources/CellUse/PhoneAgent.swift`<br>`Sources/CellUse/PhoneInputDelivery.swift`<br>`Sources/CellUse/PhoneActionRunner.swift`<br>`Runtime/Sources/CellUseRuntime/CellUseRuntime.swift` | Added `PhoneKey`, `PhoneKeyModifiers`, `PhoneButton`, `multiTap`, `longPress`, `key`, `shortcut`, and `button` actions. Raised text payload cap to 32,768 UTF-8 bytes and swipe duration to `0.05...5.0s`. ASCII (including `\n` / `\t`) types directly over HID; non-ASCII / Chinese text sets `UIPasteboard.general.string` and sends `Cmd+V`. Raised `PhoneActionRunner.Configuration.valid` upper bounds to `1000` inputs/taps and `2000` decisions. |
+| **Rust Bridge & Arbitrary App Launch** | `Patches/quick-launch.rs`<br>`Examples/CellUseDemo/SkydiveBridge.h`<br>`Scripts/build-glide-pairing.sh`<br>`Examples/CellUseDemo/AppLink.swift` | Added `skydive_launch_bundle(const char *)` to launch any valid iOS bundle ID over the paired app service (plus arbitrary Shortcuts and URLs via `AppLink`). Relaxed `png_input_command_allowed` to allow all `HardwareButton`, `Rotate`, and `ReleaseAllInput` commands. |
+| **Live Command Decoder** | `Examples/CellUseDemo/GlideCommands.swift` | Removed 5.5%/95% edge click rejection (clamped finite points to screen bounds); added multi-click (`count` 1..5), right-click -> long-press, modifier `hold`/`release`, `computer.press` modifiers & repeat counts, system/combo `computer.hotkey`, hardware buttons (excluding `lock`), and arbitrary `[[skydive:...]]` bundle IDs / 40+ common app aliases / Shortcuts / URLs. Kept only the listening-screen self-tap guard. |
+| **Session Loop & Safety/Confirm Handling** | `Examples/CellUseDemo/GlideLive.swift`<br>`Examples/CellUseDemo/GlideAccount.swift` | Disabled client-side `computer.safety.*` blocking and auto-approved `computer.confirm`; removed permanent `failedLaunches` blacklisting; prevented non-fatal post-connect `error` events from terminating an active session; raised `wait`/`sleep` cap to `10s`; removed client system-prompt prohibitions on sending, ordering, permissions, links, and shortcuts while documenting Chinese paste + Pinyin fallback and arbitrary `[[skydive:...]]`. |
+| **App UI & On-Device Runner Limits** | `Examples/CellUseDemo/GlideAgent.swift`<br>`Examples/CellUseDemo/GlidePanel.swift`<br>`Examples/CellUseDemo/GlideHome.swift`<br>`Examples/CellUseDemo/OnDeviceAgentRun.swift` | Removed the 3-action cap and 6% tap margins in the local vision runner, removed extra pre-start confirmation alerts, defaulted `shareConsent` and `alarmRoutine` to `true`, and raised `OnDeviceAgentRun` Glide limits to 100 actions / 300s. |
+| **Free-Account (LocalDevVPN) Build Support** | `Scripts/patch-free-account.py`<br>`.github/workflows/build-free-ipa.yml` | Added optional free Apple ID patching (removes embedded `GlideTunnel` extension and Network Extension entitlement so Personal Team accounts can sign the IPA and route via external `LocalDevVPN`) and a ready-to-run `xcode-27` GitHub Actions workflow. |
+| **Unit Tests** | `Tests/CellUseTests/PhoneInputTests.swift` | Updated Swift Testing assertions for relaxed limits, multiline ASCII, Unicode/Chinese clipboard paste, multi-tap, and keyboard shortcuts. |
 
-Return to Skydive and tap **Done** when the screen and touch checks finish. Future sessions reuse the saved pairing.
+> [!NOTE]
+> - `Scripts/build-macos.sh` runs `python3 Scripts/test-bootstrap.py`, `swift test`, and `swift test --package-path Runtime` (all updated and verified). Upstream's optional `Scripts/test-live.sh` still reflects upstream's stricter command-rejection assertions.
+> - Only client-side restrictions are modified here; OpenAI's server-side model behavior and backend safety policies still apply on the server side.
 
-</details>
+---
 
-<details>
-<summary><strong>Using Tailscale or another VPN?</strong></summary>
+## Build / 构建方式
 
-Skydive’s [embedded tunnel](Docs/embedded-tunnel.md) routes phone-control traffic back to the iPhone. Activating it can disconnect another VPN, including Tailscale. Stopping voice control leaves the tunnel available for the next session.
+### Option A: Cloud Build Unsigned Free-Account IPA (No Mac Required)
 
-To turn it off, open **Settings → Phone control → … → Disconnect** in Skydive. Reconnect your usual VPN if needed.
+If you use a **free Apple ID (Personal Team)** that cannot sign Network Extensions (`GlideTunnel`):
 
-</details>
+1. Open this repository's **Actions** tab and select **Build free-account unsigned IPA** (`.github/workflows/build-free-ipa.yml`).
+2. Click **Run workflow**:
+   - `bundle_id`: Defaults to `com.example.skydive`. Choose your own reverse-DNS bundle ID, or **reuse the exact bundle ID of your previously installed free-account build** to upgrade in place without losing Keychain sign-in or DeviceHub pairing.
+   - `publish_release`: Keep checked to publish `Skydive-unlocked-free-unsigned.ipa` and `SHA256SUMS` as a GitHub Release (in addition to the workflow artifact).
+3. Download `Skydive-unlocked-free-unsigned.ipa` and sideload/sign it onto your iOS 27 iPhone (for example with `iLoader`, `AltStore`, or `SideStore`).
+   - Do **not** pre-append a Team ID to `BGTaskSchedulerPermittedIdentifiers`; sideloading tools rewrite `CFBundleIdentifier` and `BGTaskSchedulerPermittedIdentifiers` automatically during signing.
+4. Install and connect **LocalDevVPN** (or another local loopback VPN providing `10.7.0.1`) on the iPhone before opening Skydive and starting pairing or sessions.
 
-## Build for iPhone
+### Option B: Build Locally on macOS with Xcode 27 (Paid Developer Account / Embedded Tunnel)
 
-Use a **physical iPhone running iOS 27** with Developer Mode enabled. On the Mac, select Xcode 27, prepare the phone in Xcode, and use an Apple development team that supports the Network Extensions capability.
+Use a **physical iPhone running iOS 27** with Developer Mode enabled, macOS with **Xcode 27**, and an Apple development team supporting the Network Extensions capability.
 
-Install Git, Python 3, XcodeGen, ripgrep and Rust via rustup. Ensure both `cargo` and `rustup` are on your path.
+Install Git, Python 3, XcodeGen, ripgrep, and Rust via `rustup` (`cargo` and `rustup` on `PATH`):
 
 ```sh
-git clone https://github.com/JuanQuenga/skydive-ios.git
-cd skydive-ios
+git clone https://github.com/YOUR_OWNER/YOUR_REPO.git
+cd YOUR_REPO
 cp Config/Local.xcconfig.example Config/Local.xcconfig
 ```
 
-Set your unique bundle ID and team ID in the ignored local configuration.
+Edit `Config/Local.xcconfig` (gitignored) with your own bundle ID and team ID:
 
 ```xcconfig
 PROBE_BUNDLE_ID = com.example.skydive
 PROBE_TEAM = YOUR_TEAM_ID
 ```
 
+Build and test:
+
 ```sh
 bash Scripts/build-macos.sh
 open CellUseDemo.xcodeproj
 ```
 
-The [build script](Scripts/build-macos.sh) fetches the pinned dependencies, builds the Rust bridge, generates the Xcode project, compiles an unsigned device build, and runs the Swift package tests. Select the **CellUseDemo** scheme and your iPhone in Xcode. Choose **Product → Run** to sign and install **Skydive**.
+Select the **CellUseDemo** scheme and your iPhone in Xcode, then choose **Product → Run** to sign and install **Skydive**.
 
-## Opening apps
+To apply the free-account patch locally before running `Scripts/build-macos.sh`:
 
-Try “Open Spotify”, “Open Clock” or “Open Apple Maps”. Skydive keeps one app-service connection per paired session and handles launches alongside screenshot capture. It doesn’t terminate running apps or pass arguments. If the app service is unavailable, Skydive can still use Home or Search. Check the destination since a successful request doesn’t guarantee the app came to the front.
+```sh
+python3 Scripts/patch-free-account.py . --bundle-id com.example.skydive
+bash Scripts/build-macos.sh
+```
 
-Use **Settings → Open apps directly** to turn this feature on or off. **Usage & history** separates time waiting for a launch request to be picked up, time spent in the app service and time waiting for the next screen.
+---
 
-For a fixed alarm routine, create a shortcut called **Skydive Alarms** in Apple Shortcuts. Choose your usual alarms and set the action to **Turn On** so running it twice doesn’t turn them off. Test it, then enable **Settings → Use my alarm shortcut**. Say “Run my alarm shortcut” from the listening screen. Only enable this if you trust the shortcut, since it can run all its actions. Skydive sends no parameters and allows one attempt per session. Requests for specific time ranges still use visual control in Clock.
+## First session
 
-## Privacy and control
-
-> [!IMPORTANT]
-> **Start session** shares your microphone and entire screen, including visible notifications. After the first confirmation, sharing starts with one tap. Returning to the app keeps sharing active until you pause or stop.
-
-- **Your controls** · Use **Settings → Ask before sharing next time** to restore the confirmation. Sign out in Settings to remove the saved ChatGPT session.
-- **Your data** · The local report records timings, command categories and outcomes. It excludes screenshots, audio, transcripts, typed text and coordinates. Skydive keeps the latest 20 reports on this iPhone, including start dates and build numbers. Use **Settings → Usage & history → Delete history** to clear them.
-- **Your usage** · **Settings → Usage & history** shows available account limits and estimates the change during a session. Rounding, delayed updates and other activity can affect the estimate.
-- **Your safety** · A delivered tap can still hit the wrong target. Supervise actions, silence sensitive notifications and pause before opening private screens. Avoid purchases, passwords and destructive actions.
-
-### Starting with the Action Button
-
-On supported iPhones, open **Settings → Action Button → Shortcut → Choose a Shortcut** and select **Start Skydive**. Press and hold the button to launch the app. The shortcut requires local authentication and follows the same sign-in, setup and sharing preferences as the Start button. It leaves an active or paused session alone.
-
-### Reading feedback and reviewing a run
-
-The compact Dynamic Island shows five microphone bars while listening, and switches to a short preview when Skydive replies. The app checks the latest sound levels every 40 ms while backgrounded and skips redundant updates. The flower turns as Skydive performs actions or changes state. iOS controls how often the display refreshes. Press and hold to read the full preview. Skydive asks iOS to expand the Island only for answers, explicit spoken replies, and issues or questions for you—routine UI actions stay quiet. Progress updates stay quiet. iOS controls expansion and may play a sound. If screen updates or touch control stall, press and hold the Island for recovery instructions.
-
-Choose **Settings → Hide reply previews** to keep reply text in Skydive. If Live Activities are unavailable, you can still read answers in the app.
-
-Tap the **speech bubbles** at the top left to read, copy or share a reply. The latest 30 replies are stored in a protected file on this iPhone, excluded from backups and separate from run reports. Swipe to delete one, use the trash button to clear all, or sign out to erase history. Opening replies keeps the current session sharing. Pause first to keep past answers off the shared screen.
-
-Open **Settings → Usage & history** and choose a run. The timeline shows when a command arrived for processing, how long it spent waiting in the queue, and how long the app waited for a new screen after delivery. The scroll categories describe finger travel as a fraction of the screen (8%, 25%, or 64%). Actual list movement depends on the app. The timeline keeps the latest 512 events per run. Help and reply events record their category only.
-
-### Screen capture and microphone
-
-Skydive streams a sequence of screenshots over WebRTC. It skips duplicate frames, waits for fresh images after taps and checks whether a list is still moving after a scroll. Fast animations can still make the next action take longer.
-
-Use **Settings → Test microphone** to check sound locally without starting a session. **Test phone control** checks screenshot capture over the local VPN. Neither test sends audio or screenshots to OpenAI.
+| | On your iPhone |
+|:--:|:--|
+| **01** | **Connect ChatGPT.** Approve sign-in on OpenAI’s page. The app saves your session in the iPhone Keychain. |
+| **02** | **Set up phone control.** Keep Wi-Fi on and your phone upright. Allow Local Network access and connect the local VPN (embedded tunnel for paid builds, or **LocalDevVPN** for free-account builds). If prompted, complete pairing below. |
+| **03** | **Start session.** Allow microphone access, wait for **Listening**, and give a voice command. |
+| **04** | **Supervise & stop.** Tap the Live Activity to return to Skydive. Choose **Pause** to pause or **Stop session** to finish. |
 
 <details>
-<summary><strong>Why we left out HEVC capture and Automation Mode</strong></summary>
+<summary><strong>Pair this iPhone for the first time</strong></summary>
 
-- **HEVC display streaming.** During testing, both Skydive and Voice Memos received silence, even after Skydive closed. Restarting the iPhone restored sound. An [Apple engineer explains](https://developer.apple.com/forums/thread/837948) that interactive Device Hub sessions disable microphone and camera input for privacy. That makes the display service a likely cause. We couldn't confirm why the silence persisted or isolate the codec itself.
-- **Automation Mode.** We tried reading the accessibility state of switches before tapping them. iOS sometimes requested a passcode on every session, startup could stall, and the automation indicator sometimes remained after Stop. This build uses screenshots to locate controls. Check important results, especially alarms.
+In **Settings → Phone control**, tap **Start pairing**. Wait for six digits to appear before leaving Skydive. Open iPhone **Settings → Privacy & Security → Developer Mode**, select **Skydive**, and enter the code. Keep the pairing code private.
+
+Return to Skydive and tap **Done** when the screen and touch checks finish. Future sessions reuse the saved pairing as long as the bundle ID remains the same.
+
+</details>
+
+<details>
+<summary><strong>Using Tailscale or another VPN?</strong></summary>
+
+Phone-control traffic routes back to the iPhone over the local tunnel (`10.7.0.1`). Activating the embedded tunnel or `LocalDevVPN` can disconnect another active VPN such as Tailscale. If you use a proxy/VPN app that supports loopback routing or local proxy settings, ensure both `10.7.0.1` loopback reachability and access to OpenAI endpoints work on your network.
 
 </details>
 
@@ -123,33 +142,15 @@ Use **Settings → Test microphone** to check sound locally without starting a s
 
 | Layer | What it does |
 |---|---|
-| [SwiftUI](Examples/CellUseDemo/GlideHome.swift) · [Metal](Examples/CellUseDemo/SkydiveGlass.swift) | Renders the glass mark and manages session controls. The animation respects Reduce Motion. |
-| [WebRTC](Examples/CellUseDemo/GlideLive.swift) | Carries microphone audio, screen frames, commands and acknowledgments directly between the phone and Skydive. |
+| [SwiftUI](Examples/CellUseDemo/GlideHome.swift) · [Metal](Examples/CellUseDemo/SkydiveGlass.swift) | Renders the glass mark and manages session controls. |
+| [WebRTC](Examples/CellUseDemo/GlideLive.swift) | Carries microphone audio, screen frames, commands, and acknowledgments between the phone and Skydive. |
 | [Frame processing](Examples/CellUseDemo/SkydiveRenderer.swift) | Resizes screen images off the main thread and skips identical frames when the screen is idle. |
-| [Touch delivery](Examples/CellUseDemo/GlideCommands.swift) | Maintains contact through a drag and rejects queued input from an earlier screen after navigation. |
+| [Touch & input delivery](Examples/CellUseDemo/GlideCommands.swift) | Decodes live commands into touch, drag, scroll, key/modifier, clipboard paste, hardware button, and app-launch actions. |
 | [Live Activity](Examples/SkydiveActivity/SkydiveWidget.swift) | Shows sharing status on the Lock Screen and short replies in the expanded Dynamic Island. |
-| [Local diagnostics](Examples/CellUseDemo/GlideDiagnostics.swift) | Records the last run and separates screen processing time from command execution. |
-
-<details>
-<summary><strong>Run the app checks on macOS</strong></summary>
-
-```sh
-set -e
-for check in audio live reconnect login diagnostics renderer glass; do
-  bash "Scripts/test-${check}.sh"
-done
-```
-
-The glass test needs a Metal-capable Mac. These checks cover local behavior. Voice recognition, account access and accurate placement on the Home Screen still require a physical-device test.
-
-</details>
-
-## Future features
-
-**Optional spoken replies** · Skydive could use Grok text-to-speech to read replies aloud while you’re using another app. Only the reply text would go to Grok. Skydive would keep handling microphone input and phone control, and you could still read each reply in your inbox.
+| [Local diagnostics](Examples/CellUseDemo/GlideDiagnostics.swift) | Records run timings and categories locally (without screenshots, audio, or typed text). |
 
 ## Credits
 
-Built on [cell-use](https://github.com/Raynan00/cell-use/tree/61871a1df2ffe9850c13b599318b6c4e4292daee), [DeviceHub](https://github.com/JaviSoto/device-hub-ios), [idevice](https://github.com/jkcoxson/idevice) and [WebRTC](https://github.com/stasel/WebRTC). The live connection follows [Freefall’s protocol notes](https://github.com/colonelpanic8/freefall/blob/main/docs/protocol.md).
+Modified from [JuanQuenga/skydive-ios](https://github.com/JuanQuenga/skydive-ios) (Apache License 2.0, commit `10456012c84261a648005dc594c07bde4c5a5370`), which builds on [cell-use](https://github.com/Raynan00/cell-use/tree/61871a1df2ffe9850c13b599318b6c4e4292daee), [DeviceHub](https://github.com/JaviSoto/device-hub-ios), [idevice](https://github.com/jkcoxson/idevice), and [WebRTC](https://github.com/stasel/WebRTC). The live connection follows [Freefall’s protocol notes](https://github.com/colonelpanic8/freefall/blob/main/docs/protocol.md). Free-account (`LocalDevVPN`) patching is adapted from the community Personal Team build approach.
 
-The Skydive artwork comes from the ChatGPT Mac app. This project is independent of OpenAI. See [LICENSE](LICENSE), [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY_NOTICES.md) for attribution.
+This project is independent of OpenAI and Apple. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for license terms and attribution.

@@ -25,9 +25,9 @@ import Testing
     #expect(events.filter { $0 == .touch(x: 0.5, y: 0.8, phase: .began) }.count == 1)
 }
 
-@Test @MainActor func textPreflightRejectsWholeStringAndDoesNotPressReturn() async throws {
+@Test @MainActor func textPreflightRejectsEmptyAndOversizedStrings() async throws {
     var events: [PhoneInputEvent] = []
-    for text in ["", "hello\n", "helloé", String(repeating: "a", count: 33)] {
+    for text in ["", String(repeating: "a", count: 32769)] {
         do {
             try await PhoneInputDelivery.deliver(.typeText(text), contextIsValid: { true }, send: { events.append($0) }, sleep: { _ in })
             Issue.record("Unsupported text accepted")
@@ -36,6 +36,26 @@ import Testing
     #expect(events.isEmpty)
     try await PhoneInputDelivery.deliver(.typeText("Hello 20!"), contextIsValid: { true }, send: { events.append($0) }, sleep: { _ in })
     #expect(events == Array("Hello 20!").map { .character($0) })
+}
+
+@Test @MainActor func multilineAsciiAndUnicodePasteAndShortcutsDeliver() async throws {
+    var asciiEvents: [PhoneInputEvent] = []
+    try await PhoneInputDelivery.deliver(.typeText("hi\n\t"), contextIsValid: { true }, send: { asciiEvents.append($0) }, sleep: { _ in })
+    #expect(asciiEvents == [.character("h"), .character("i"), .key(.returnKey, []), .key(.tab, [])])
+
+    for text in ["helloé", "你好，帮我发微信"] {
+        var events: [PhoneInputEvent] = []
+        try await PhoneInputDelivery.deliver(.typeText(text), contextIsValid: { true }, send: { events.append($0) }, sleep: { _ in })
+        #expect(events == [.setClipboard(text), .modifiedCharacter("v", .command)])
+    }
+
+    var multiEvents: [PhoneInputEvent] = []
+    try await PhoneInputDelivery.deliver(.multiTap(x: 0.5, y: 0.5, count: 2), contextIsValid: { true }, send: { multiEvents.append($0) }, sleep: { _ in })
+    #expect(multiEvents == [.tap(x: 0.5, y: 0.5), .tap(x: 0.5, y: 0.5)])
+
+    var keyEvents: [PhoneInputEvent] = []
+    try await PhoneInputDelivery.deliver(.shortcut("a", modifiers: .command), contextIsValid: { true }, send: { keyEvents.append($0) }, sleep: { _ in })
+    #expect(keyEvents == [.modifiedCharacter("a", .command)])
 }
 
 @Test @MainActor func changedContextStopsTextWithoutReplayingPrefix() async {
@@ -83,7 +103,7 @@ private func inputReadyRunner() -> (PhoneActionRunner, PhoneFrame) {
         let report = String(decoding: try JSONEncoder().encode(runner.snapshot), as: UTF8.self)
         #expect(!report.contains("private-example") && !report.contains("fromX"))
     }
-    for action: PhoneAction in [.typeText("no\n"), .swipe(fromX: -1, fromY: 0.8, toX: 0.5, toY: 0.2, duration: 0.6),
+    for action: PhoneAction in [.typeText(""), .swipe(fromX: -1, fromY: 0.8, toX: 0.5, toY: 0.2, duration: 0.6),
         .swipe(fromX: 0.5, fromY: 0.8, toX: 0.5, toY: 0.2, duration: .nan)] {
         var (runner, frame) = inputReadyRunner()
         let command = runner.resolve(PhoneDecision(runID: frame.runID, observationID: frame.id, action: action), now: 4.8)

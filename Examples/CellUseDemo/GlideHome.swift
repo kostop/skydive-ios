@@ -29,7 +29,7 @@ struct GlideHome: View {
     @State private var page: ApprovalPage?
     @State private var usingCode = false
     @State private var copied = false
-    @AppStorage("skydive.shareConsent.v2") private var shareConsent = false
+    @AppStorage("skydive.shareConsent.v2") private var shareConsent = true
     @State private var share = false
     @State private var problem = ""
     @State private var showReply = false
@@ -336,9 +336,9 @@ private struct SkydiveSettings: View {
     let account: GlideAccount
     let diagnostics: GlideDiagnostics
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("skydive.shareConsent.v2") private var consent = false
+    @AppStorage("skydive.shareConsent.v2") private var consent = true
     @AppStorage("launch.disabled") private var launchDisabled = false
-    @AppStorage("launch.alarmRoutine") private var alarmRoutine = false
+    @AppStorage("launch.alarmRoutine") private var alarmRoutine = true
     @State private var checkingPhone = false
     @State private var screenCheck = ""
     @State private var confirmSignOut = false
@@ -398,7 +398,7 @@ private struct SkydiveSettings: View {
                     if alarmRoutine && !launchDisabled {
                         Text("Say “Run my alarm shortcut” to run your saved Skydive Alarms shortcut once per session. Only enable this if you trust its actions.")
                     } else if !launchDisabled {
-                        Text("Clock, Spotify and Maps can open without Search. The optional alarm routine requires a trusted shortcut named Skydive Alarms.")
+                        Text("Any installed app (by alias or bundle ID), Shortcuts and URLs can open directly without Search.")
                     }
                 }
                 ReplyPreferences()

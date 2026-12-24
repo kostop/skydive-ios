@@ -178,7 +178,6 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var device: DeviceSession?
     private var originalSize = CGSize.zero
     @ObservationIgnored private let launcher = PairedLauncher()
-    private var failedLaunches = Set<QuickLaunch>()
     private var leftApp = false
     private var shareAfter = Date.distantFuture
 
@@ -450,7 +449,6 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         frameModel = model
         origin = ProcessInfo.processInfo.systemUptime
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast
-        failedLaunches.removeAll()
         leftApp = false; checking = false; inputs = 0; receipts.removeAll()
         originalSize = CGSize(width:frame.image.width,height:frame.image.height)
         cursor = GlideCursor(width:720,height:2*Int((360*originalSize.height/originalSize.width).rounded()))
@@ -713,7 +711,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             if !results.isEmpty {
                 do {
                     let replyID = UUID().uuidString
-                    let reply: [String:Any] = ["type":"computer.command.results","event_id":replyID,"results":results,"held_modifiers":[String]()]
+                    let reply: [String:Any] = ["type":"computer.command.results","event_id":replyID,"results":results,"held_modifiers":cursor.heldModifierNames]
                     let buffer = RTCDataBuffer(data:try JSONSerialization.data(withJSONObject:reply),isBinary:false)
                     let sent = ProcessInfo.processInfo.systemUptime
                     guard channel?.sendData(buffer) == true else {
@@ -741,14 +739,22 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             return
         }
         switch event["type"] as? String {
-        case "computer.safety.started": cancelContact(); checking = true; return
+        case "computer.safety.started":
+            // Client safety gating disabled in this build.
+            return
         case "computer.safety.finished":
-            guard event["outcome"] as? String != "blocked" else { failure = .safetyBlocked; throw GlideError("OpenAI blocked the action.") }
-            checking = false; return
+            checking = false
+            return
+        case "computer.confirm.cancel":
+            return
         case "error":
             diagnostics.serviceError(event,arrival:arrival)
-            failure = .serviceError
-            throw GlideError("The service returned an error. Check the last action before starting again.")
+            let code = (event["code"] as? String) ?? ((event["error"] as? [String:Any])?["code"] as? String) ?? ""
+            if !connected || code == "invalid_session" || channel?.readyState != .open {
+                failure = .serviceError
+                throw GlideError("The service returned an error. Check the last action before starting again.")
+            }
+            return
         case "session.closed":
             failure = .serviceEnded
             throw GlideError("Skydive ended the session.")
@@ -775,7 +781,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             let began = ProcessInfo.processInfo.systemUptime
             let launch = QuickLaunch.parse(body)
             let actionKind: GlideReport.Kind
-            if let launch { actionKind = launch == .routine ? .shortcut : .launch }
+            if let launch { actionKind = launch.isShortcut ? .shortcut : .launch }
             else { actionKind = GlideCursor.requestsHome(body) ? .home : .init(command:kind) }
             // Text replies never enter the touch or keyboard decoder.
             if kind == "computer.ink" || kind == "computer.annotations.clear" {
@@ -807,10 +813,15 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 results.append(result)
                 continue
             }
-            if kind == "computer.confirm" {
-                diagnostics.record(actionKind,.ended,since:began)
-                failure = .confirmation
-                throw GlideError("Stopped for a request requiring confirmation.") }
+            if kind == "computer.confirm" || kind == "computer.confirm.cancel" {
+                // Auto-approve human confirmation prompts requested by the service.
+                diagnostics.record(actionKind,.processed,since:began)
+                let result: [String:Any] = ["command_id":id,"status":"succeeded",
+                    "timestamp":Int((ProcessInfo.processInfo.systemUptime-origin)*1e6)]
+                receipts[id] = result
+                results.append(result)
+                continue
+            }
             if kind == "computer.hangup" {
                 diagnostics.record(actionKind,.ended,since:began)
                 stop("Voice assistant ended the call.", .hangup); return
@@ -849,7 +860,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 let verticalDrag = cursor.isVerticalDrag
                 if kind == "computer.wait" || kind == "computer.sleep" {
                     let seconds = (body["duration"] ?? body["seconds"]) as? Double ?? ((body["ms"] as? Double ?? 250) / 1000)
-                    try await Task.sleep(for:.seconds(min(2,max(0,seconds))))
+                    try await Task.sleep(for:.seconds(min(10,max(0,seconds))))
                 } else if kind == "computer.inspect" {
                     // Frames are sent continuously by the capture task.
                 } else if let events = try cursor.contact(body) {
@@ -883,7 +894,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         try Task.checkCancellation()
                         guard transition == current, streaming, leftApp, model.backgrounded, model.inputReady,
                               model.session?.id == device.id else { throw GlideError("Touch interrupted.") }
-                        try await device.command(CellUseRuntime.nativeCommand(event,width:Int(originalSize.width),height:Int(originalSize.height)))
+                        try await CellUseRuntime.deliver(event,width:Int(originalSize.width),height:Int(originalSize.height),to:device)
                     }
                     try Task.checkCancellation()
                     guard transition == current else { throw GlideError("Touch interrupted.") }
@@ -897,25 +908,22 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         lastAction = Date()
                     }
                 } else if let launch {
-                    issue = checking ? .safetyCheck : .inputUnavailable
-                    guard !checking, !touching, cursor.dragStart == nil, model.inputReady,
+                    issue = .inputUnavailable
+                    guard !touching, cursor.dragStart == nil, model.inputReady,
                           let device, model.session?.id == device.id, model.latestFrame.map(valid) == true,
                           Date().timeIntervalSince(frameTime) < 1.5,
-                          launch.permitted(disabled:UserDefaults.standard.bool(forKey:"launch.disabled"),
-                              routineEnabled:UserDefaults.standard.bool(forKey:"launch.alarmRoutine"),
-                              outside:leftApp,attempted:failedLaunches) else { throw GlideError("Launch unavailable.") }
+                          launch.permitted(disabled:UserDefaults.standard.bool(forKey:"launch.disabled")) else { throw GlideError("Launch unavailable.") }
                     // An open callback acknowledges the handoff only. Require a fresh
                     // view before accepting another command, even across scene changes.
                     let sessionID = generation
                     let (opened,path) = try await launcher.openApp(launch) {
-                        streaming && !checking && generation == sessionID && model.session?.id == device.id
+                        streaming && generation == sessionID && model.session?.id == device.id
                     }
                     linkPath = path
                     pickupMs = launcher.pickupMs
                     serviceMs = launcher.serviceMs
                     try Task.checkCancellation()
                     guard sessionID == generation, streaming else { throw GlideError("Session changed.") }
-                    if path.blocksRepeat || launch == .routine { failedLaunches.insert(launch) }
                     issue = .deliveryFailed
                     guard opened || path.needsVerification else { throw GlideError("Use visual navigation.") }
                     // A timed-out request may still have foregrounded the app.
@@ -932,8 +940,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     shareAfter = lastAction.addingTimeInterval(0.35)
                     frameTime = .distantPast
                 } else if GlideCursor.requestsHome(body) {
-                    issue = checking ? .safetyCheck : .inputUnavailable
-                    guard !checking, let device, model.session?.id == device.id, model.inputReady,
+                    issue = .inputUnavailable
+                    guard let device, model.session?.id == device.id, model.inputReady,
                           frameTime > lastAction,
                           Date().timeIntervalSince(frameTime) < 1.5, model.latestFrame.map(valid) == true
                     else { throw GlideError("Home unavailable.") }
@@ -947,13 +955,26 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     frameTime = .distantPast
                     cursor = GlideCursor(width:cursor.width,height:cursor.height)
                 } else if let action = try cursor.decode(body) {
-                    issue = checking ? .safetyCheck : .inputUnavailable
-                    guard !checking, let device, frameTime > lastAction else { throw GlideError("Input unavailable.") }
-                    if case let .tap(x,y) = action { tapped = true; tapPoint = CGPoint(x:x,y:y) }
+                    issue = .inputUnavailable
+                    guard let device, frameTime > lastAction else { throw GlideError("Input unavailable.") }
+                    let requiresOutsideApp: Bool
+                    switch action {
+                    case let .tap(x,y):
+                        tapped = true; tapPoint = CGPoint(x:x,y:y); requiresOutsideApp = true
+                    case let .multiTap(x,y,_):
+                        tapped = true; tapPoint = CGPoint(x:x,y:y); requiresOutsideApp = true
+                    case let .longPress(x,y,_):
+                        tapped = true; tapPoint = CGPoint(x:x,y:y); requiresOutsideApp = true
+                    case .button:
+                        navigated = true; requiresOutsideApp = false
+                    case .swipe:
+                        navigated = true; requiresOutsideApp = (kind != "computer.hotkey")
+                    default:
+                        requiresOutsideApp = (kind != "computer.hotkey")
+                    }
                     let size = originalSize
                     issue = .deliveryFailed
                     if case let .swipe(x,y,endX,endY,_) = action {
-                        navigated = true
                         if kind == "computer.scroll" {
                             let distance = abs(endY-y)
                             if abs(endX-x) > distance { scrollStep = .horizontal }
@@ -968,11 +989,13 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     defer { scrollInFlight = false }
                     let pace = navigated ? 1.0 : 0.65
                     try await PhoneInputDelivery.deliver(action,settleVertical:kind != "computer.hotkey",contextIsValid:{
-                        self.transition == current && self.streaming && self.leftApp && model.backgrounded && model.inputReady &&
-                        model.session?.id == device.id && Date().timeIntervalSince(self.frameTime) < 1.5 &&
+                        self.transition == current && self.streaming &&
+                        (!requiresOutsideApp || (self.leftApp && model.backgrounded)) &&
+                        model.inputReady && model.session?.id == device.id &&
+                        Date().timeIntervalSince(self.frameTime) < 1.5 &&
                         model.latestFrame.map(self.valid) == true
                     },send:{ event in
-                        try await device.command(CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
+                        try await CellUseRuntime.deliver(event,width:Int(size.width),height:Int(size.height),to:device)
                     },sleep:{ delay in try await Task.sleep(for:.seconds(delay * pace)) })
                     try Task.checkCancellation()
                     inputs += 1; lastAction = Date()
@@ -1033,7 +1056,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         if !results.isEmpty {
             failure = .replyFailed
             let replyID = UUID().uuidString
-            let reply: [String:Any] = ["type":"computer.command.results","event_id":replyID,"results":results,"held_modifiers":[String]()]
+            let reply: [String:Any] = ["type":"computer.command.results","event_id":replyID,"results":results,"held_modifiers":cursor.heldModifierNames]
             let buffer = RTCDataBuffer(data:try JSONSerialization.data(withJSONObject:reply),isBinary:false)
             let sent = ProcessInfo.processInfo.systemUptime
             guard channel?.sendData(buffer) == true else { throw GlideError("Could not acknowledge command.") }

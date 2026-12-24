@@ -1,6 +1,6 @@
-// Only the active paired screenshot session may consume a launch request.
-// No caller-supplied bundle IDs, arguments, environment, or process controls.
+// Any valid iOS bundle ID can be launched through the active paired screenshot session.
 mod quick_launch {
+    use std::ffi::{CStr, c_char};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ mod quick_launch {
         picked: Option<Instant>,
         finished: Option<Instant>,
         id: u64,
-        bundle: &'static str,
+        bundle: String,
         created: Instant,
         status: i32,
     }
@@ -26,7 +26,7 @@ mod quick_launch {
             Some(Self)
         }
 
-        pub(super) fn next(&self) -> Option<(u64, &'static str)> {
+        pub(super) fn next(&self) -> Option<(u64, String)> {
             let mut slot = SLOT.lock().ok()?;
             let r = slot.2.as_mut()?;
             if r.status != 0 { return None; }
@@ -36,7 +36,7 @@ mod quick_launch {
             }
             r.picked = Some(Instant::now());
             r.status = 2;
-            Some((r.id, r.bundle))
+            Some((r.id, r.bundle.clone()))
         }
     }
     impl Drop for Owner {
@@ -48,21 +48,40 @@ mod quick_launch {
         }
     }
 
-    /// Start a fixed launch, returning zero when no session can accept it.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn skydive_launch_begin(target: u32) -> u64 {
-        let bundle = match target {
-            1 => "com.apple.mobiletimer",
-            2 => "com.spotify.client",
-            3 => "com.apple.Maps",
-            _ => return 0,
-        };
+    fn enqueue(bundle: String) -> u64 {
         let Ok(mut slot) = SLOT.lock() else { return 0 };
         if !slot.0 || slot.2.is_some() { return 0; }
         slot.1 = slot.1.wrapping_add(1).max(1);
         slot.2 = Some(Request { id: slot.1, bundle, created: Instant::now(), status: 0, picked: None, finished: None });
         WAKE.notify_one();
         slot.1
+    }
+
+    /// Start a fixed launch target (kept for compatibility).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn skydive_launch_begin(target: u32) -> u64 {
+        let bundle = match target {
+            1 => "com.apple.mobiletimer",
+            2 => "com.spotify.client",
+            3 => "com.apple.Maps",
+            5 => "com.tencent.xin",
+            6 => "com.meituan.imeituan",
+            _ => return 0,
+        };
+        enqueue(bundle.to_owned())
+    }
+
+    /// Start launching any arbitrary valid iOS bundle ID.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn skydive_launch_bundle(bundle: *const c_char) -> u64 {
+        if bundle.is_null() { return 0; }
+        let Ok(raw) = unsafe { CStr::from_ptr(bundle) }.to_str() else { return 0 };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 256
+            || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+            return 0;
+        }
+        enqueue(trimmed.to_owned())
     }
 
     /// Zero pending, one accepted, negative unavailable/connection/rejection/timeout.
@@ -125,7 +144,7 @@ mod quick_launch {
                 continue;
             };
             let result = timeout(Duration::from_millis(2500),
-                active.launch_application(bundle, &[], false, false, None, None, None)).await;
+                active.launch_application(&bundle, &[], false, false, None, None, None)).await;
             let status = match result {
                 Ok(Ok(_)) => 1,
                 Ok(Err(_)) => -3,
@@ -147,7 +166,7 @@ mod quick_launch {
         rt.block_on(async {
             let id = skydive_launch_begin(3);
             tokio::time::timeout(Duration::from_millis(50), WAKE.notified()).await.unwrap();
-            assert_eq!(owner.next(), Some((id, "com.apple.Maps")));
+            assert_eq!(owner.next(), Some((id, "com.apple.Maps".to_owned())));
             finish(id, 1);
             assert!(skydive_launch_ms(id, false) >= 0 && skydive_launch_ms(id, true) >= 0);
             skydive_launch_poll(id, true);
@@ -156,13 +175,13 @@ mod quick_launch {
         let first = skydive_launch_begin(1);
         assert_ne!(first, 0);
         assert_eq!(skydive_launch_begin(2), 0);
-        assert_eq!(owner.next(), Some((first, "com.apple.mobiletimer")));
+        assert_eq!(owner.next(), Some((first, "com.apple.mobiletimer".to_owned())));
         assert_eq!(owner.next(), None);
         skydive_launch_poll(first, true);
         let second = skydive_launch_begin(2);
         finish(first, 1);
         assert_eq!(skydive_launch_poll(second, false), 0);
-        assert_eq!(owner.next(), Some((second, "com.spotify.client")));
+        assert_eq!(owner.next(), Some((second, "com.spotify.client".to_owned())));
         finish(second, 1);
         assert_eq!(skydive_launch_poll(second, false), 1);
         drop(owner);

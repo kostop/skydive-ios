@@ -5,6 +5,9 @@ import Foundation
 import ImageIO
 import CellUse
 import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Platform adapter: native screenshots and HID delivery, independent of the
 /// provider's decision policy. No network connection is created by this adapter.
@@ -95,7 +98,7 @@ public final class CellUseRuntime {
                                 latest.image.height == command.imageHeight &&
                                 (0...self.runner.configuration.maximumFrameAge).contains(Date().timeIntervalSince(latest.metadata.receivedAt))
                         }, send: { event in
-                            try await self.session.command(Self.nativeCommand(event, width: command.imageWidth, height: command.imageHeight))
+                            try await Self.deliver(event, width: command.imageWidth, height: command.imageHeight, to: self.session)
                         })
                         guard !Task.isCancelled else { return }
                         self.runner.acknowledge(command: command.id, accepted: true, now: ProcessInfo.processInfo.systemUptime)
@@ -114,6 +117,25 @@ public final class CellUseRuntime {
 
     public func updateInputReadiness(_ ready: Bool) { currentInputReady = ready }
 
+    public static func deliver(_ event: PhoneInputEvent, width: Int, height: Int, to session: DeviceSession) async throws {
+        if case let .setClipboard(text) = event {
+            #if canImport(UIKit)
+            UIPasteboard.general.string = text
+            #endif
+            return
+        }
+        try await session.command(nativeCommand(event, width: width, height: height))
+    }
+
+    private static func nativeModifiers(_ modifiers: PhoneKeyModifiers) -> KeyModifiers {
+        var result: KeyModifiers = []
+        if modifiers.contains(.command) { result.insert(.command) }
+        if modifiers.contains(.control) { result.insert(.control) }
+        if modifiers.contains(.option) { result.insert(.option) }
+        if modifiers.contains(.shift) { result.insert(.shift) }
+        return result
+    }
+
     public static func nativeCommand(_ event: PhoneInputEvent, width: Int, height: Int) -> DeviceCommand {
         func point(_ x: Double, _ y: Double) -> TargetPixelPoint {
             TargetPixelPoint(x: x * Double(width), y: y * Double(height))
@@ -124,6 +146,35 @@ public final class CellUseRuntime {
             let nativePhase: TouchPhase = switch phase { case .began: .began; case .moved: .moved; case .ended: .ended }
             return .touch(TouchCommand(contactID: 0, point: point(x, y), phase: nativePhase))
         case let .character(character): return .keyTap(.character(character), modifiers: [])
+        case let .modifiedCharacter(character, modifiers):
+            return .keyTap(.character(character), modifiers: nativeModifiers(modifiers))
+        case let .key(key, modifiers):
+            let deviceKey: DeviceKey = switch key {
+            case .delete: .delete
+            case .downArrow: .downArrow
+            case .escape: .escape
+            case .leftArrow: .leftArrow
+            case .returnKey: .return
+            case .rightArrow: .rightArrow
+            case .space: .space
+            case .tab: .tab
+            case .upArrow: .upArrow
+            }
+            return .keyTap(deviceKey, modifiers: nativeModifiers(modifiers))
+        case let .button(button):
+            let deviceButton: DeviceButton = switch button {
+            case .home: .home
+            case .volumeUp: .volumeUp
+            case .volumeDown: .volumeDown
+            case .mute: .mute
+            case .siri: .siri
+            }
+            return .buttonTap(deviceButton)
+        case let .setClipboard(text):
+            #if canImport(UIKit)
+            UIPasteboard.general.string = text
+            #endif
+            return .keyTap(.character("v"), modifiers: [.command])
         case .releaseAll: return .releaseAllInput
         }
     }

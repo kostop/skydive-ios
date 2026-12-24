@@ -18,7 +18,7 @@ public struct PhoneActionRunner {
         public var requiredFrames = 2
         public init() {}
         var valid: Bool {
-            maximumInputs > 0 && maximumInputs <= 100 && maximumTaps > 0 && maximumTaps <= 100 && maximumDecisions > 0 && maximumDecisions <= 200 &&
+            maximumInputs > 0 && maximumInputs <= 1000 && maximumTaps > 0 && maximumTaps <= 1000 && maximumDecisions > 0 && maximumDecisions <= 2000 &&
             requiredFrames > 0 && requiredFrames <= 10 &&
             [runTimeout, decisionTimeout, deliveryTimeout, frameTimeout, maximumFrameAge,
              maximumDecisionFrameAge, initialDelay, afterTapDelay].allSatisfy { $0.isFinite && $0 > 0 }
@@ -147,7 +147,7 @@ public struct PhoneActionRunner {
         let index = snapshot.observations.count - 1
         snapshot.observations[index].resolvedSeconds = now - startedAt
         switch decision.action {
-        case .tap, .swipe, .typeText:
+        case .tap, .multiTap, .longPress, .swipe, .typeText, .key, .shortcut, .button:
             if let error = decision.action.inputValidationError { stop(error); return nil }
             guard snapshot.inputs.count < configuration.maximumInputs else { stop("inputLimit"); return nil }
             if case .tap = decision.action, snapshot.taps.count >= configuration.maximumTaps { stop("tapLimit"); return nil }

@@ -1,30 +1,76 @@
 import Foundation
 
 /// Coordinates are fractions of the full portrait screenshot, in [0, 1).
+public enum PhoneKey: String, Codable, Sendable, Equatable {
+    case delete, downArrow, escape, leftArrow, returnKey, rightArrow, space, tab, upArrow
+}
+
+public struct PhoneKeyModifiers: OptionSet, Codable, Sendable, Hashable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    public static let command = Self(rawValue: 1 << 0)
+    public static let control = Self(rawValue: 1 << 1)
+    public static let option = Self(rawValue: 1 << 2)
+    public static let shift = Self(rawValue: 1 << 3)
+}
+
+public enum PhoneButton: String, Codable, Sendable, Equatable {
+    case home, volumeUp, volumeDown, mute, siri
+}
+
 public enum PhoneAction: Codable, Sendable, Equatable {
     case tap(x: Double, y: Double)
+    case multiTap(x: Double, y: Double, count: Int)
+    case longPress(x: Double, y: Double, duration: Double)
     case swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double)
-    /// Printable US-ASCII only, 1...32 characters. No implicit Return.
+    /// Any non-empty text up to 32768 UTF-8 bytes. ASCII (including newline/tab)
+    /// is typed via HID; Unicode/Chinese text is inserted via clipboard paste.
     case typeText(String)
+    case key(PhoneKey, modifiers: PhoneKeyModifiers, count: Int)
+    case shortcut(String, modifiers: PhoneKeyModifiers)
+    case button(PhoneButton)
     case wait(seconds: Double)
     case finish
 }
 
 extension PhoneAction {
     public var isInput: Bool {
-        switch self { case .tap, .swipe, .typeText: true; case .wait, .finish: false }
+        switch self {
+        case .tap, .multiTap, .longPress, .swipe, .typeText, .key, .shortcut, .button: true
+        case .wait, .finish: false
+        }
     }
     public var kind: String {
-        switch self { case .tap: "tap"; case .swipe: "swipe"; case .typeText: "typeText"; case .wait: "wait"; case .finish: "finish" }
+        switch self {
+        case .tap: "tap"
+        case .multiTap: "multiTap"
+        case .longPress: "longPress"
+        case .swipe: "swipe"
+        case .typeText: "typeText"
+        case .key: "key"
+        case .shortcut: "shortcut"
+        case .button: "button"
+        case .wait: "wait"
+        case .finish: "finish"
+        }
     }
     public var inputValidationError: String? {
         func point(_ x: Double, _ y: Double) -> Bool { x.isFinite && y.isFinite && (0..<1).contains(x) && (0..<1).contains(y) }
         switch self {
         case let .tap(x, y): return point(x, y) ? nil : "invalidTap"
+        case let .multiTap(x, y, count):
+            return point(x, y) && (1...5).contains(count) ? nil : "invalidTap"
+        case let .longPress(x, y, duration):
+            return point(x, y) && duration.isFinite && (0.05...5).contains(duration) ? nil : "invalidTap"
         case let .swipe(x, y, endX, endY, duration):
-            return point(x, y) && point(endX, endY) && (x != endX || y != endY) && duration.isFinite && (0.2...1).contains(duration) ? nil : "invalidSwipe"
+            return point(x, y) && point(endX, endY) && (x != endX || y != endY) && duration.isFinite && (0.05...5).contains(duration) ? nil : "invalidSwipe"
         case let .typeText(text):
-            return (1...32).contains(text.utf8.count) && text.utf8.allSatisfy { (32...126).contains($0) } ? nil : "unsupportedText"
+            return !text.isEmpty && text.utf8.count <= 32768 ? nil : "unsupportedText"
+        case let .key(_, _, count):
+            return (1...50).contains(count) ? nil : "invalidKey"
+        case let .shortcut(char, _):
+            return char.utf8.count == 1 && (32...126).contains(char.utf8.first ?? 0) ? nil : "invalidKey"
+        case .button: return nil
         case .wait, .finish: return "notInput"
         }
     }

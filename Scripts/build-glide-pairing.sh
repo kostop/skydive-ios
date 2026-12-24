@@ -66,9 +66,7 @@ patch('Rust/DeviceHubFFI/src/protocol.rs',[
 ('    let deadline = tokio::time::sleep(Duration::from_secs(120));\n    tokio::pin!(deadline);\n',''),
 ("                _ = &mut deadline => break 'probe Ok(()),\n",""),
 ('            tokio::time::sleep(Duration::from_secs(1)).await;\n            Ok::<(), PublicFailure>(())','            tokio::time::sleep(Duration::from_millis(65)).await;\n            Ok::<(), PublicFailure>(())'),
-('                     ControlCommand::ReleaseAllInput)','''                     ControlCommand::HardwareButton(crate::model::HardwareButtonIntent {
-                         button: DhHardwareButton::Home, phase: DhButtonPhase::Tap
-                     }) | ControlCommand::ReleaseAllInput)'''),
+('                     ControlCommand::ReleaseAllInput)','''                     ControlCommand::HardwareButton(_) | ControlCommand::Rotate(_) | ControlCommand::ReleaseAllInput)'''),
 ('    let screenshot = stage(\n        SCREENSHOT_TIMEOUT,','''    read_probe_frame(&mut screenshot_client, emitter).await
 }
 

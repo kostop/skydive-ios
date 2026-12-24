@@ -1,0 +1,99 @@
+name: Build free-account unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "CFBundleIdentifier (e.g. com.example.skydive; reuse your previous ID to upgrade without re-pairing)"
+        required: false
+        default: "com.example.skydive"
+        type: string
+      publish_release:
+        description: "Publish the unsigned IPA as a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare build tools
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Patch for free Apple account signing (external LocalDevVPN)
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id || 'com.example.skydive' }}
+        run: |
+          python3 Scripts/patch-free-account.py . --bundle-id "$BUNDLE_ID"
+          git diff --stat
+
+      - name: Build unsigned IPA and run Swift package tests
+        run: |
+          bash Scripts/build-macos.sh
+          test -f .build/cell-use-demo-unsigned.ipa
+
+      - name: Verify IPA contents
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id || 'com.example.skydive' }}
+        run: |
+          python3 - <<'PY'
+          import os, plistlib, zipfile
+
+          expected_bundle_id = os.environ["BUNDLE_ID"].strip()
+          ipa = ".build/cell-use-demo-unsigned.ipa"
+          with zipfile.ZipFile(ipa) as z:
+              names = z.namelist()
+              assert not any("GlideTunnel" in n for n in names), "tunnel extension still embedded"
+              info = [n for n in names if n.endswith(".app/Info.plist")][0]
+              plist = plistlib.loads(z.read(info))
+              actual_id = plist.get("CFBundleIdentifier")
+              bg_ids = plist.get("BGTaskSchedulerPermittedIdentifiers") or []
+              print("bundle id:", actual_id)
+              print("version:", plist.get("CFBundleShortVersionString"), plist.get("CFBundleVersion"))
+              print("minimum iOS:", plist.get("MinimumOSVersion"))
+              print("BGTaskSchedulerPermittedIdentifiers:", bg_ids)
+              assert actual_id == expected_bundle_id, f"unexpected bundle id: {actual_id}"
+              assert f"{expected_bundle_id}.probe.*" in bg_ids, f"unexpected BGTask IDs: {bg_ids}"
+          PY
+          cp .build/cell-use-demo-unsigned.ipa Skydive-unlocked-free-unsigned.ipa
+          shasum -a 256 Skydive-unlocked-free-unsigned.ipa | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skydive-unlocked-free-unsigned-ipa
+          path: |
+            Skydive-unlocked-free-unsigned.ipa
+            SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish IPA as a GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_ID: ${{ inputs.bundle_id || 'com.example.skydive' }}
+        run: |
+          tag="free-build-${{ github.run_number }}"
+          cat > release-notes.md <<EOF
+          Unsigned free-account Skydive IPA built from this repository (\`${{ github.sha }}\`)
+          with \`CFBundleIdentifier=${BUNDLE_ID}\` and external \`LocalDevVPN\` tunnel support.
+
+          - Client-side input, command, app-launch, and confirmation/safety restrictions relaxed.
+          - Requires an iPhone running iOS 27 with Developer Mode enabled and an active external loopback VPN (such as LocalDevVPN).
+          - Review the **Safety Risks / 安全风险** section in \`README.md\` before installing or running.
+          EOF
+          gh release create "$tag" Skydive-unlocked-free-unsigned.ipa SHA256SUMS \
+            --title "Skydive Modified Free-Account Unsigned IPA ($tag)" \
+            --notes-file release-notes.md
