@@ -238,7 +238,7 @@ public final class CellUseRuntime {
     /// fixed-order cycling: with 3 keyboards the cumulative offsets 1, 3, 6 never reach
     /// offset 2, so the switch bounces between the other two. Single steps first cover
     /// fixed-order cycling; the escalating tail covers recent-use order and reset.
-    public static func keyboardSwitchSchedule(keyboardCount: Int?, preferredDepth: Int?) -> [Int] {
+    nonisolated public static func keyboardSwitchSchedule(keyboardCount: Int?, preferredDepth: Int?) -> [Int] {
         let count = min(max(keyboardCount ?? 4, 2), 5)
         var schedule = Array(repeating: 1, count: count - 1)
         if count > 2 { schedule += Array(2...(count - 1)) }
