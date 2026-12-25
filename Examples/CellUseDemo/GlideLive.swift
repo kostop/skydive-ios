@@ -320,7 +320,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             activity.update(.sharing)
         }
         audioMonitor = Task {
-            var health = AudioHealth(now:ProcessInfo.processInfo.systemUptime)
+            let monitorStart = ProcessInfo.processInfo.systemUptime
+            var health = AudioHealth(now:monitorStart)
             while !Task.isCancelled && streaming {
                 do { try await Task.sleep(for:.milliseconds(audioReady ? 500 : (quietInput ? 400 : 125))) } catch { return }
                 guard !Task.isCancelled, streaming, peer === pc else { return }
@@ -340,7 +341,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 if micMuted {
                     // Text / MCP mode intentionally mutes the microphone so ambient room noise
                     // cannot trigger voice commands; keep monitoring only video stall.
-                    if counters.sampledSeconds >= 12 && counters.videoPackets == 0 {
+                    if counters.reportsVideo && counters.videoPackets == 0
+                        && ProcessInfo.processInfo.systemUptime - monitorStart >= 12 {
                         stop("Your screen wasn’t sending. Start a new session to retry.", .connectionFailed)
                         return
                     }

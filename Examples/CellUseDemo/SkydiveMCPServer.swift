@@ -144,8 +144,9 @@ private final class MCPHTTPTransport: @unchecked Sendable {
                 let requestHandler = self.handler
                 Task { [weak self] in
                     let response = await requestHandler(request)
-                    self?.queue.async {
-                        self?.sendAndCloseLocked(key, response: response)
+                    guard let transport = self else { return }
+                    transport.queue.async {
+                        transport.sendAndCloseLocked(key, response: response)
                     }
                 }
             }
@@ -358,7 +359,8 @@ final class SkydiveMCPServer {
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             let rc = getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
             guard rc == 0 else { continue }
-            let ip = String(cString: host)
+            let end = host.firstIndex(of: 0) ?? host.endIndex
+            let ip = String(decoding: host[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
             if ip.hasPrefix("169.254.") || ip.hasPrefix("10.7.") { continue }
             if name == "en0" { return ip }
             if fallback == nil { fallback = ip }
