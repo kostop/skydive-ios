@@ -458,7 +458,7 @@ private struct SkydiveSettings: View {
                         Label("Usage & history",systemImage:"chart.bar")
                     }
                 }
-                Section("Auto-Sleep") {
+                Section {
                     Picker("Idle timeout",selection:$idleSleepSeconds) {
                         Text("Off").tag(0.0)
                         Text("3 minutes").tag(180.0)
@@ -470,6 +470,8 @@ private struct SkydiveSettings: View {
                     .onChange(of:idleSleepSeconds) { _, newValue in
                         live.idleSleepSeconds = newValue
                     }
+                } header: {
+                    Text("Auto-Sleep")
                 } footer: {
                     Text("Automatically stops the live session, microphone, and phone control when there is no voice, MCP, or keyboard input for the chosen time. If MCP Server is enabled, a new MCP prompt wakes it again.")
                 }
