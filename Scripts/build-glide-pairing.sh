@@ -63,10 +63,9 @@ patch('Vendor/idevice/idevice/src/remote_pairing/responder.rs', [
 ('let pin = format!("{:06}", rand::rng().random_range(0..1_000_000));','let pin = self.pending_code.take().unwrap_or_else(Self::new_code);'),
 ('deliver_pin_before_m2(pin, pin_callback,','deliver_pin_before_m2(pin.to_string(), pin_callback,')])
 patch('Rust/DeviceHubFFI/src/protocol.rs',[
-('    let deadline = tokio::time::sleep(Duration::from_secs(120));\n    tokio::pin!(deadline);\n',''),
-("                _ = &mut deadline => break 'probe Ok(()),\n",""),
-('            tokio::time::sleep(Duration::from_secs(1)).await;\n            Ok::<(), PublicFailure>(())','            tokio::time::sleep(Duration::from_millis(65)).await;\n            Ok::<(), PublicFailure>(())'),
-('                     ControlCommand::ReleaseAllInput)','''                     ControlCommand::HardwareButton(_) | ControlCommand::Rotate(_) | ControlCommand::ReleaseAllInput)'''),
+('''                     ControlCommand::HardwareButton(crate::model::HardwareButtonIntent {
+                         button: DhHardwareButton::Home, phase: DhButtonPhase::Tap
+                     }) | ControlCommand::ReleaseAllInput)''','''                     ControlCommand::HardwareButton(_) | ControlCommand::Rotate(_) | ControlCommand::ReleaseAllInput)'''),
 ('''async fn handle_keyboard_intent_with_sink(
     intent: KeyboardIntent,
     cleanup: &mut InputCleanupState,
@@ -258,15 +257,6 @@ async fn handle_keyboard_intent_with_sink(
     }
     Ok(())
 }'''),
-('    let screenshot = stage(\n        SCREENSHOT_TIMEOUT,','''    read_probe_frame(&mut screenshot_client, emitter).await
-}
-
-async fn read_probe_frame(
-    screenshot_client: &mut ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>,
-    emitter: &EventEmitter,
-) -> Result<crate::png::PngDimensions, PublicFailure> {
-    let screenshot = stage(
-        SCREENSHOT_TIMEOUT,'''),
 ('''    let keyboard_service_id = stage(INPUT_TIMEOUT, input_service_connection_failed(),
         universal_hid.create_keyboard_service(&KeyboardServiceConfiguration::default())).await?;
     tokio::time::sleep(Duration::from_millis(300)).await;''', '''    // Create the virtual USB HID keyboard lazily on a dedicated connection and
@@ -278,8 +268,6 @@ async fn read_probe_frame(
     let keyboard_idle = tokio::time::sleep(Duration::from_secs(86400));
     tokio::pin!(keyboard_idle);
     let mut keyboard_idle_armed = false;'''),
-("    let result = 'probe: loop {", """    let mut screen = open_screenshot_service(readiness, adapter, handshake).await?;
-    let result = 'probe: loop {"""),
 ('''                command = controls.receive() => {
                     let Some(command) = command else {
                         break 'probe Err(PublicFailure::new("control_channel_closed",
@@ -388,14 +376,18 @@ async fn read_probe_frame(
         drop(kb_client);
     }
     cleanup_inputs(&mut cleanup, &mut universal_hid, 0, &mut indigo_hid).await;'''),
-('            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;', '''            // Reuse the service between frames. Reconnect if iOS closes it.
-            let dimensions = match read_probe_frame(&mut screen, emitter).await {
-                Ok(frame) => frame,
-                Err(_) => {
-                    screen = open_screenshot_service(readiness, adapter, handshake).await?;
-                    read_probe_frame(&mut screen, emitter).await?
-                }
-            };'''),
+('''                        if let Err(failure) = release_all_inputs_bounded(
+                            &mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid,
+                        ).await {''', '''                        // Rotation makes old coordinates unsafe: drop the lazy keyboard too.
+                        keyboard_idle_armed = false;
+                        if let Some((mut kb_client, kb_id)) = keyboard_hid.take() {
+                            let _ = kb_client.cancel_keyboard(kb_id, None).await;
+                            cleanup.pressed_keys.clear();
+                            drop(kb_client);
+                        }
+                        if let Err(failure) = release_all_inputs_bounded(
+                            &mut cleanup, &mut universal_hid, 0, &mut indigo_hid,
+                        ).await {'''),
 ('    emitter.listener_ready(port)?;', '''    emitter.listener_ready(port)?;
     let code = PairableHost::<RpPairingSocket<TcpStream>>::new_code();
     emitter.pairing_code(code.to_string())?;'''),

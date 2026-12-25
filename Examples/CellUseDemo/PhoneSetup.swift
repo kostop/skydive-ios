@@ -48,7 +48,7 @@ struct PhoneSetup: View {
         case .pairing:
             return model.pairingCode == nil ? "Stay here until your six-digit code appears." : "Remember these digits before you switch to Settings. Only enter them on this iPhone."
         case .choose: return "Choose only the iPhone you’re holding."
-        case .finding: return "Keep Wi-Fi on and hold your phone upright. Skydive is checking the screen and touch controls."
+        case .finding: return "Keep Wi-Fi on. Skydive is checking the screen and touch controls."
         case .ready: return "Your iPhone is connected. Screen sharing with OpenAI starts only when you start a live session."
         case .failed: return issue
         }

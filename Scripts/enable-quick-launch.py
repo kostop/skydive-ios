@@ -4,9 +4,9 @@ from pathlib import Path
 src = Path('Rust/DeviceHubFFI/src')
 protocol = src / 'protocol.rs'
 text = protocol.read_text()
-anchor = """    let mut screen = open_screenshot_service(readiness, adapter, handshake).await?;
+anchor = """    let mut next_capture = tokio::time::Instant::now();
     let result = 'probe: loop {"""
-insert = """    let mut screen = open_screenshot_service(readiness, adapter, handshake).await?;
+insert = """    let mut next_capture = tokio::time::Instant::now();
     // An adapter clone shares the authenticated tunnel. Keep the launch future
     // pinned across screenshots and drop it with the input loop on disconnect.
     let launches = quick_launch::serve(adapter.clone(), handshake.clone());

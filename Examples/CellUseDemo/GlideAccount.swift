@@ -203,7 +203,7 @@ struct SessionVault {
         Verify the final placement when rearranging icons, and use Home to finish editing if needed.
         """
         var session: [String:Any] = ["type":"skydive","computer":computer,"context":"""
-        You control an iPhone in portrait at \(width)x\(height) pixels. Wait for the user's spoken or typed instruction (including text prompts sent via input.text.append or initial session input).
+        You control an iPhone screen that starts at \(width)x\(height) pixels and may rotate to landscape; always use the coordinate space of the latest frame. Wait for the user's spoken or typed instruction (including text prompts sent via input.text.append or initial session input).
         You start inside Skydive on its listening screen. Do nothing until you receive an instruction. Never tap Skydive's own Pause/Stop controls on the listening screen; leave Skydive via [[skydive:...]], Home, or Spotlight.
         \(launch)
         For visual navigation to another app from Skydive, issue computer.press with key home and wait for the Home Screen.

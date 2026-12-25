@@ -44,18 +44,19 @@ struct Frame {
     var latestFrame:Frame?
     var hasSession = false, pairing = false, connecting = false, closing = false
     var initialized = false, backgrounded = false, canStart = true, discoveryActive = false
-    var phoneReady:Bool { hasSession && latestFrame?.metadata.orientation == .portrait }
+    var phoneReady:Bool { hasSession && latestFrame != nil }
     let localConnection = Tunnel()
     var devices = [DeviceSummary(id:.init(rawValue:"one"))]
     var opened:String?
     var fail = false
+    var frameOrientation = Frame.Metadata.Orientation.portrait
     var stops = 0
     func stop() async { stops += 1; discoveryActive = false; hasSession = false; latestFrame = nil }
     func prepare() async { initialized = true }
     func startDiscovery() { discoveryActive = true }
     func connect(to device:DeviceSummary) {
         opened = device.id.rawValue
-        if !fail { hasSession = true; latestFrame = Frame() }
+        if !fail { hasSession = true; latestFrame = Frame(metadata: .init(orientation: frameOrientation)) }
     }
 }
 @main struct Test {
@@ -101,7 +102,11 @@ struct Frame {
         await idle.stop()
         try await idle.restorePhone()
         precondition(idle.readyToStream && idle.opened == "one")
-        print("Reconnect, cancellation and repeated screenshot sessions passed")
+        let landscape = ProbeModel()
+        landscape.frameOrientation = .landscape
+        try await landscape.restorePhone()
+        precondition(landscape.readyToStream && landscape.latestFrame?.metadata.orientation == .landscape)
+        print("Reconnect, repeated screenshot sessions, cancellation and landscape startup passed")
     }
 }
 SWIFT

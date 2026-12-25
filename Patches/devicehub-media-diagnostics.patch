@@ -245,7 +245,13 @@
                  error: mediaSystemError(
 --- a/Rust/DeviceHubFFI/include/device_hub_ffi.h
 +++ b/Rust/DeviceHubFFI/include/device_hub_ffi.h
-@@ -214,6 +214,8 @@
+@@ -209,11 +209,14 @@
+ #define DH_EVENT_VIDEO_DISCONTINUITY ((DhEventKind)17)
+ #define DH_EVENT_INPUT_READY ((DhEventKind)18)
+ #define DH_EVENT_DISPLAY_GEOMETRY ((DhEventKind)19)
++#define DH_EVENT_INPUT_SUSPENDED ((DhEventKind)20)
+ 
+ typedef uint32_t DhRemoteOperation;
  #define DH_REMOTE_OPERATION_SCREENSHOT ((DhRemoteOperation)1)
  #define DH_REMOTE_OPERATION_CONTROL_STREAM ((DhRemoteOperation)2)
  #define DH_REMOTE_OPERATION_PAIR_VERIFY ((DhRemoteOperation)3)
@@ -256,7 +262,16 @@
  #define DH_VIDEO_NEGOTIATION_SUCCEEDED ((DhVideoNegotiationOutcome)1)
 --- a/Rust/DeviceHubFFI/src/abi.rs
 +++ b/Rust/DeviceHubFFI/src/abi.rs
-@@ -348,6 +348,8 @@
+@@ -336,6 +336,8 @@
+     InputReady = 18,
+     /// `display_geometry` contains device-reported orientation and pixel geometry.
+     DisplayGeometry = 19,
++    /// Screenshot geometry is temporarily untrusted. Native input is suspended.
++    InputSuspended = 20,
+ }
+ 
+ /// Operation selected by [`DhRemoteSessionConfig`].
+@@ -348,6 +350,8 @@
      ControlStream = 2,
      /// Authenticate one discovered endpoint with Pair Verify and complete.
      PairVerify = 3,
@@ -309,7 +324,209 @@
      }
 --- a/Rust/DeviceHubFFI/src/session.rs
 +++ b/Rust/DeviceHubFFI/src/session.rs
-@@ -1172,7 +1172,7 @@
+@@ -153,6 +153,7 @@
+         dimensions: PngDimensions,
+     },
+     InputReady,
++    InputSuspended,
+     DisplayGeometry(DhDisplayGeometry),
+     Completed,
+     Failed(Vec<u8>),
+@@ -191,14 +192,25 @@
+ /// Protocol-owned receive side and readiness gates for generation-safe control.
+ pub(crate) struct ControlGate {
+     receiver: mpsc::Receiver<ControlCommand>,
+-    input_ready: Arc<AtomicBool>,
++    input_ready: Arc<StdMutex<bool>>,
+     video_control_ready: Arc<AtomicBool>,
+     video_negotiation_pending: Arc<AtomicBool>,
+ }
+ 
+ impl ControlGate {
+     pub(crate) fn enable_input(&self) {
+-        self.input_ready.store(true, Ordering::Release);
++        *self.input_ready.lock().unwrap() = true;
++    }
++
++    pub(crate) fn suspend_input(&mut self) -> bool {
++        // Admission holds the same lock through enqueue, so after this point no
++        // old input can slip back into the queue while we discard it.
++        let mut ready = self.input_ready.lock().unwrap();
++        if !std::mem::replace(&mut *ready, false) {
++            return false;
++        }
++        while self.receiver.try_recv().is_ok() {}
++        true
+     }
+ 
+     pub(crate) async fn receive(&mut self) -> Option<ControlCommand> {
+@@ -206,9 +218,36 @@
+     }
+ }
+ 
++#[cfg(test)]
++mod input_suspension_tests {
++    use super::*;
++
++    #[test]
++    fn suspension_discards_pre_rotation_commands_and_reopens_for_stable_input() {
++        let (send, receiver) = mpsc::channel(4);
++        let mut gate = ControlGate {
++            receiver,
++            input_ready: Arc::new(StdMutex::new(false)),
++            video_control_ready: Arc::new(AtomicBool::new(false)),
++            video_negotiation_pending: Arc::new(AtomicBool::new(false)),
++        };
++        assert!(!gate.suspend_input());
++        gate.enable_input();
++        assert!(send.try_send(ControlCommand::Touch(TouchIntent::Tap { x: 1, y: 2 })).is_ok());
++        assert!(gate.suspend_input());
++        assert!(!*gate.input_ready.lock().unwrap());
++        assert!(matches!(gate.receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
++        assert!(!gate.suspend_input());
++        gate.enable_input();
++        assert!(*gate.input_ready.lock().unwrap());
++        assert!(send.try_send(ControlCommand::Touch(TouchIntent::Tap { x: 3, y: 4 })).is_ok());
++        assert!(matches!(gate.receiver.try_recv(), Ok(ControlCommand::Touch(TouchIntent::Tap { x: 3, y: 4 }))));
++    }
++}
++
+ impl Drop for ControlGate {
+     fn drop(&mut self) {
+-        self.input_ready.store(false, Ordering::Release);
++        *self.input_ready.lock().unwrap() = false;
+         self.video_control_ready.store(false, Ordering::Release);
+         self.video_negotiation_pending
+             .store(false, Ordering::Release);
+@@ -329,6 +368,10 @@
+ 
+     pub(crate) fn input_ready(&self) -> Result<(), PublicFailure> {
+         self.send(EventMessage::InputReady)
++    }
++
++    pub(crate) fn input_suspended(&self) -> Result<(), PublicFailure> {
++        self.send(EventMessage::InputSuspended)
+     }
+ 
+     pub(crate) fn display_geometry(
+@@ -611,7 +654,7 @@
+     dispatcher: Option<JoinHandle<()>>,
+     emitter: EventEmitter,
+     generation: DhGeneration,
+-    input_ready: Arc<AtomicBool>,
++    input_ready: Arc<StdMutex<bool>>,
+     lifecycle: Arc<AtomicU8>,
+     media: MediaEmitter,
+     pending_request_id: Arc<AtomicU64>,
+@@ -674,7 +717,7 @@
+         let (cancel, cancel_receiver) = watch::channel(false);
+         let (acknowledgements, acknowledgement_receiver) = mpsc::channel(ACK_QUEUE_CAPACITY);
+         let (controls, control_receiver) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+-        let input_ready = Arc::new(AtomicBool::new(false));
++        let input_ready = Arc::new(StdMutex::new(false));
+         let video_control_ready = Arc::new(AtomicBool::new(false));
+         let video_negotiation_pending = Arc::new(AtomicBool::new(false));
+         let control_gate = ControlGate {
+@@ -804,7 +847,7 @@
+                         self.media.disable();
+                         let _ = self.start.send(StartCommand::Shutdown);
+                         let _ = self.cancel.send(true);
+-                        self.input_ready.store(false, Ordering::Release);
++                        *self.input_ready.lock().unwrap() = false;
+                         self.video_control_ready.store(false, Ordering::Release);
+                         self.video_negotiation_pending
+                             .store(false, Ordering::Release);
+@@ -824,7 +867,7 @@
+                     {
+                         self.media.disable();
+                         self.pending_request_id.store(0, Ordering::Release);
+-                        self.input_ready.store(false, Ordering::Release);
++                        *self.input_ready.lock().unwrap() = false;
+                         self.video_control_ready.store(false, Ordering::Release);
+                         self.video_negotiation_pending
+                             .store(false, Ordering::Release);
+@@ -982,8 +1025,7 @@
+         generation: DhGeneration,
+         intent: TouchIntent,
+     ) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(ControlCommand::Touch(intent), "touch_input")
++        self.enqueue_input(generation, ControlCommand::Touch(intent), "touch_input")
+     }
+ 
+     pub(crate) fn send_keyboard(
+@@ -991,8 +1033,7 @@
+         generation: DhGeneration,
+         intent: KeyboardIntent,
+     ) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(ControlCommand::Keyboard(intent), "keyboard_input")
++        self.enqueue_input(generation, ControlCommand::Keyboard(intent), "keyboard_input")
+     }
+ 
+     pub(crate) fn send_hardware_button(
+@@ -1000,8 +1041,8 @@
+         generation: DhGeneration,
+         intent: HardwareButtonIntent,
+     ) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(
++        self.enqueue_input(
++            generation,
+             ControlCommand::HardwareButton(intent),
+             "hardware_button_input",
+         )
+@@ -1012,22 +1053,28 @@
+         generation: DhGeneration,
+         intent: RotationIntent,
+     ) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(ControlCommand::Rotate(intent), "rotation")
++        self.enqueue_input(generation, ControlCommand::Rotate(intent), "rotation")
+     }
+ 
+     pub(crate) fn release_all_input(&self, generation: DhGeneration) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(ControlCommand::ReleaseAllInput, "input_cleanup")
+-    }
+-
+-    fn require_input_ready(&self, generation: DhGeneration) -> Result<(), PublicFailure> {
++        self.enqueue_input(generation, ControlCommand::ReleaseAllInput, "input_cleanup")
++    }
++
++    fn enqueue_input(
++        &self,
++        generation: DhGeneration,
++        command: ControlCommand,
++        stage: &'static str,
++    ) -> Result<(), PublicFailure> {
+         self.require_generation(generation, "input")?;
+-        self.require_ready_flag(
+-            &self.input_ready,
+-            "input",
+-            "Input requires authenticated HID services in the active generation.",
+-        )
++        let ready = self.input_ready.lock().unwrap();
++        if self.lifecycle.load(Ordering::Acquire) != STATE_RUNNING || !*ready {
++            return Err(invalid_control_state(
++                stage,
++                "Input requires authenticated HID services and trusted display geometry.",
++            ));
++        }
++        self.enqueue_control(command, stage)
+     }
+ 
+     fn require_generation(
+@@ -1081,7 +1128,7 @@
+         self.media.disable();
+         let previous = self.lifecycle.swap(STATE_STOPPED, Ordering::AcqRel);
+         self.pending_request_id.store(0, Ordering::Release);
+-        self.input_ready.store(false, Ordering::Release);
++        *self.input_ready.lock().unwrap() = false;
+         self.video_control_ready.store(false, Ordering::Release);
+         self.video_negotiation_pending
+             .store(false, Ordering::Release);
+@@ -1172,7 +1219,7 @@
      let is_control_stream = matches!(
          &operation,
          Operation::Remote(operation)
@@ -318,6 +535,22 @@
      );
      let result = if is_control_stream {
          Some(runtime.block_on(crate::protocol::run(
+@@ -1370,6 +1417,15 @@
+             DhBytes::empty(),
+             None,
+         ),
++        EventMessage::InputSuspended => (
++            DhEventKind::InputSuspended,
++            DhSessionState::Connected,
++            DhConnectionPhase::Streaming,
++            0,
++            0,
++            DhBytes::empty(),
++            None,
++        ),
+         EventMessage::DisplayGeometry(geometry) => {
+             display_geometry_view = Some(*geometry);
+             (
 --- a/Rust/DeviceHubFFI/src/protocol.rs
 +++ b/Rust/DeviceHubFFI/src/protocol.rs
 @@ -402,6 +402,12 @@
@@ -333,7 +566,7 @@
          RemoteMode::Screenshot => {
              capture_screenshot(&readiness, &mut adapter, &mut handshake, &emitter).await?;
              stage(
-@@ -469,7 +475,7 @@
+@@ -469,12 +475,20 @@
      provider: &mut impl RsdProvider,
      handshake: &mut RsdHandshake,
      emitter: &EventEmitter,
@@ -342,13 +575,25 @@
      emitter.phase(
          DhConnectionPhase::CapturingScreenshot,
          DhSessionState::Connected,
-@@ -494,7 +500,109 @@
+     )?;
+     let mut screenshot_client = open_screenshot_service(readiness, provider, handshake).await?;
++    let (screenshot, dimensions) = read_screenshot(&mut screenshot_client).await?;
++    emitter.screenshot(screenshot, dimensions)?;
++    Ok(dimensions)
++}
++
++async fn read_screenshot(
++    screenshot_client: &mut ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>,
++) -> Result<(Vec<u8>, crate::png::PngDimensions), PublicFailure> {
+     let screenshot = stage(
+         SCREENSHOT_TIMEOUT,
+         PublicFailure::new(
+@@ -494,7 +508,195 @@
              "The target returned an invalid PNG screenshot.",
          )
      })?;
 -    emitter.screenshot(screenshot, dimensions)
-+    emitter.screenshot(screenshot, dimensions)?;
-+    Ok(dimensions)
++    Ok((screenshot, dimensions))
 +}
 +
 +// Phone Probe: PNG capture and authenticated input share one owned session.
@@ -371,38 +616,33 @@
 +        IndigoHidClient::connect_rsd(adapter, handshake)).await?;
 +    let mut orientation = stage(INPUT_TIMEOUT, orientation_service_connection_failed(),
 +        OrientationServiceClient::connect_rsd(adapter, handshake)).await?;
-+    let initial_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),
-+        orientation.current_orientation()).await?;
 +    let keyboard_service_id = stage(INPUT_TIMEOUT, input_service_connection_failed(),
 +        universal_hid.create_keyboard_service(&KeyboardServiceConfiguration::default())).await?;
 +    tokio::time::sleep(Duration::from_millis(300)).await;
-+    controls.enable_input();
-+    emitter.input_ready()?;
++    let mut screen = open_screenshot_service(readiness, adapter, handshake).await?;
++    let mut previous_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),
++        orientation.current_orientation()).await?;
++    let mut input_suspended = true;
 +    let mut cleanup = InputCleanupState::default();
-+    let deadline = tokio::time::sleep(Duration::from_secs(120));
-+    tokio::pin!(deadline);
++    let mut next_capture = tokio::time::Instant::now();
 +    let result = 'probe: loop {
++        let capture_at = next_capture;
 +        let capture = async {
-+            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;
-+            let mut geometry = DhDisplayGeometry {
-+                pixel_width: dimensions.width, pixel_height: dimensions.height,
-+                orientation: DhOrientation::Unknown as u32,
-+                non_flat_orientation: DhOrientation::Unknown as u32,
-+                orientation_locked: 0, reserved: [0; 7],
-+            };
-+            // This portrait-only experiment rejects rotated frames in the app.
-+            update_geometry_orientation(&mut geometry, &initial_orientation)?;
-+            emitter.display_geometry(geometry)?;
-+            emitter.phase(DhConnectionPhase::Ready, DhSessionState::Connected)?;
-+            tokio::time::sleep(Duration::from_secs(1)).await;
-+            Ok::<(), PublicFailure>(())
++            tokio::time::sleep_until(capture_at).await;
++            // Reuse the service between frames. Reconnect if iOS closes it.
++            match read_screenshot(&mut screen).await {
++                Ok(frame) => Ok(frame),
++                Err(_) => {
++                    screen = open_screenshot_service(readiness, adapter, handshake).await?;
++                    read_screenshot(&mut screen).await
++                }
++            }
 +        };
 +        tokio::pin!(capture);
 +        loop {
 +            tokio::select! {
 +                biased;
 +                _ = cancellation.changed() => break 'probe Ok(()),
-+                _ = &mut deadline => break 'probe Ok(()),
 +                command = controls.receive() => {
 +                    let Some(command) = command else {
 +                        break 'probe Err(PublicFailure::new("control_channel_closed",
@@ -420,7 +660,39 @@
 +                    }
 +                }
 +                outcome = &mut capture => {
-+                    if let Err(failure) = outcome { break 'probe Err(failure); }
++                    let (screenshot, dimensions) = match outcome {
++                        Ok(capture) => capture,
++                        Err(failure) => break 'probe Err(failure),
++                    };
++                    let after = match stage(INPUT_TIMEOUT, orientation_state_failed(),
++                        orientation.current_orientation()).await {
++                        Ok(state) => state,
++                        Err(failure) => break 'probe Err(failure),
++                    };
++                    if probe_orientation_matches(dimensions, &previous_orientation, &after) {
++                        if let Err(failure) = publish_probe_screenshot(emitter, screenshot, dimensions, &after) {
++                            break 'probe Err(failure);
++                        }
++                        if input_suspended {
++                            controls.enable_input();
++                            if let Err(failure) = emitter.input_ready() {
++                                break 'probe Err(failure);
++                            }
++                            input_suspended = false;
++                        }
++                    } else if controls.suspend_input() {
++                        input_suspended = true;
++                        if let Err(failure) = emitter.input_suspended() {
++                            break 'probe Err(failure);
++                        }
++                        if let Err(failure) = release_all_inputs_bounded(
++                            &mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid,
++                        ).await {
++                            break 'probe Err(failure);
++                        }
++                    }
++                    previous_orientation = after;
++                    next_capture = tokio::time::Instant::now() + Duration::from_millis(65);
 +                    break;
 +                }
 +            }
@@ -430,14 +702,74 @@
 +    result
 +}
 +
++fn publish_probe_screenshot(
++    emitter: &EventEmitter,
++    screenshot: Vec<u8>,
++    dimensions: crate::png::PngDimensions,
++    after: &OrientationState,
++) -> Result<(), PublicFailure> {
++    let mut geometry = DhDisplayGeometry {
++        pixel_width: dimensions.width,
++        pixel_height: dimensions.height,
++        orientation: DhOrientation::Unknown as u32,
++        non_flat_orientation: DhOrientation::Unknown as u32,
++        orientation_locked: 0,
++        reserved: [0; 7],
++    };
++    update_geometry_orientation(&mut geometry, after)?;
++    emitter.display_geometry(geometry)?;
++    emitter.screenshot(screenshot, dimensions)?;
++    emitter.phase(DhConnectionPhase::Ready, DhSessionState::Connected)
++}
++
++fn probe_orientation_matches(
++    dimensions: crate::png::PngDimensions,
++    before: &OrientationState,
++    after: &OrientationState,
++) -> bool {
++    let Ok(before_orientation) = effective_orientation(&before.orientation, &before.non_flat_orientation) else {
++        return false;
++    };
++    let Ok(after_orientation) = effective_orientation(&after.orientation, &after.non_flat_orientation) else {
++        return false;
++    };
++    let landscape = matches!(after_orientation, DhOrientation::LandscapeLeft | DhOrientation::LandscapeRight);
++    before_orientation == after_orientation
++        && if landscape { dimensions.width > dimensions.height } else { dimensions.width < dimensions.height }
++}
++
 +fn png_input_command_allowed(command: &ControlCommand) -> bool {
 +    matches!(command, ControlCommand::Touch(_) | ControlCommand::Keyboard(_) |
-+                     ControlCommand::ReleaseAllInput)
++                     ControlCommand::HardwareButton(crate::model::HardwareButtonIntent {
++                         button: DhHardwareButton::Home, phase: DhButtonPhase::Tap
++                     }) | ControlCommand::ReleaseAllInput)
 +}
 +
 +#[cfg(test)]
 +mod png_input_tests {
 +    use super::*;
++    #[test]
++    fn screenshot_requires_stable_orientation_and_matching_dimensions() {
++        fn state(orientation: Orientation) -> OrientationState {
++            OrientationState {
++                orientation: orientation.clone(),
++                non_flat_orientation: orientation,
++                locked: false,
++            }
++        }
++        let left = state(Orientation::LandscapeLeft);
++        let right = state(Orientation::LandscapeRight);
++        let portrait = state(Orientation::Portrait);
++        let wide = crate::png::PngDimensions { width: 2400, height: 1000 };
++        let tall = crate::png::PngDimensions { width: 1000, height: 2400 };
++        assert!(probe_orientation_matches(wide, &left, &left));
++        assert!(probe_orientation_matches(wide, &right, &right));
++        assert!(probe_orientation_matches(tall, &portrait, &portrait));
++        assert!(!probe_orientation_matches(wide, &left, &right));
++        assert!(!probe_orientation_matches(wide, &portrait, &portrait));
++        assert!(!probe_orientation_matches(tall, &right, &right));
++    }
++
 +    #[test]
 +    fn admits_gestures_keyboard_cleanup_but_not_video() {
 +        for intent in [TouchIntent::Down { x: 1, y: 2 }, TouchIntent::Move { x: 2, y: 3 },
@@ -453,7 +785,7 @@
  }
  
  fn nonzero_video_ssrc(identifier: uuid::Uuid) -> u32 {
-@@ -737,7 +845,7 @@
+@@ -737,7 +939,7 @@
                  let trace_label = input_trace_label(&command);
                  if let Err(failure) = handle_control_command(
                          command,
@@ -462,7 +794,7 @@
                          VIDEO_SENDER_PORT,
                          &mut universal_hid,
                          keyboard_service_id,
-@@ -1127,7 +1235,7 @@
+@@ -1127,7 +1329,7 @@
  #[allow(clippy::too_many_arguments)]
  async fn handle_control_command(
      command: ControlCommand,
@@ -471,7 +803,7 @@
      remote_video_port: u16,
      universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
      keyboard_service_id: u64,
-@@ -1137,6 +1245,7 @@
+@@ -1137,6 +1339,7 @@
  ) -> Result<(), PublicFailure> {
      match command {
          ControlCommand::VideoControlDatagram(datagram) => video_udp
@@ -596,7 +928,15 @@
              try await rollback(
                  executor,
                  preserving: Self.invalidStateFailure
-@@ -299,7 +305,6 @@
+@@ -278,6 +284,7 @@
+                 case .displayFirstFrame,
+                      .displayGeometry,
+                      .inputReady,
++                     .inputSuspended,
+                      .pairingCode,
+                      .pairingListenerReady,
+                      .phaseChanged,
+@@ -299,7 +306,6 @@
          generation: SessionGeneration,
          context: DeviceHubNativeCallbackContext,
          relay: DeviceHubNativeSessionRelay,
@@ -604,7 +944,7 @@
          cleanupSurface: @escaping @Sendable () async -> Void
      ) -> DeviceHubNativeSessionExecutor {
          DeviceHubNativeSessionExecutor(
-@@ -308,20 +313,15 @@
+@@ -308,20 +314,15 @@
              context: context,
              retainedContext: Unmanaged.passRetained(context),
              relay: relay,
@@ -848,7 +1188,18 @@
                  ? DeviceHubNativeMediaEventDecoder(generation: generation)
                  : nil
          self.now = now
-@@ -121,21 +117,13 @@
+@@ -113,6 +109,10 @@
+                 lock.withLock {
+                     currentGeometry = geometry
+                 }
++            } else if case .inputSuspended = event {
++                lock.withLock {
++                    currentGeometry = nil
++                }
+             }
+             switch event {
+             case .cancelled, .completed, .failed:
+@@ -121,21 +121,13 @@
                  emit(event)
              }
  
@@ -877,7 +1228,7 @@
          }
      }
  
-@@ -166,8 +154,8 @@
+@@ -166,8 +158,8 @@
          }
  
          switch decoded {
@@ -888,7 +1239,7 @@
  
          case let .configuration(configuration):
              handleConfiguration(configuration)
-@@ -177,21 +165,6 @@
+@@ -177,21 +169,6 @@
  
          case let .discontinuity(discontinuity):
              handleDiscontinuity(discontinuity)
@@ -910,7 +1261,7 @@
          }
      }
  
-@@ -319,34 +292,6 @@
+@@ -319,34 +296,6 @@
          }
      }
  
@@ -945,7 +1296,7 @@
      func beginClosing() {
          lock.withLock {
              guard !isClosing else {
-@@ -511,41 +456,3 @@
+@@ -511,41 +460,3 @@
          )
      }
  }
@@ -1025,3 +1376,91 @@
  
          var firstFailure = teardownFailure
          if let handle {
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionOperation.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionOperation.swift
+@@ -233,6 +233,11 @@
+                 try emit(.hidReadinessChanged(.ready))
+             }
+ 
++        case .inputSuspended:
++            didEmitHIDReadiness = false
++            displayGeometry = nil
++            try emit(.hidReadinessChanged(.unavailable))
++
+         case let .displayGeometry(geometry):
+             displayGeometry = geometry
+ 
+@@ -290,14 +295,26 @@
+ 
+         case let .screenshot(screenshot):
+             let image = try decode(screenshot)
+-            let orientation: ScreenOrientation =
+-                screenshot.pixelSize.height >= screenshot.pixelSize.width
+-                    ? .portrait
+-                    : .landscapeLeft
++            let orientation: ScreenOrientation
++            let nativePixels: PixelSize
++            if let displayGeometry {
++                orientation = displayGeometry.orientation
++                nativePixels = displayGeometry.pixelSize
++                guard screenshot.pixelSize == orientation.orientedSize(for: nativePixels) else {
++                    return
++                }
++            } else if screenshot.pixelSize.width > screenshot.pixelSize.height {
++                // Standalone screenshots have no input geometry.
++                orientation = .landscapeLeft
++                nativePixels = PixelSize(width: screenshot.pixelSize.height, height: screenshot.pixelSize.width)
++            } else {
++                orientation = .portrait
++                nativePixels = screenshot.pixelSize
++            }
+             let metadata = ScreenshotMetadata(
+                 generation: generation,
+                 receivedAt: now(),
+-                pixelSize: screenshot.pixelSize,
++                pixelSize: nativePixels,
+                 orientation: orientation
+             )
+             frameContinuation.yield(RemoteDisplayFrame(
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionLifecycle.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionLifecycle.swift
+@@ -22,6 +22,8 @@
+     case failed(NativeSessionFailure)
+     /// The authenticated remote HID service is ready for ordered input.
+     case inputReady
++    /// PNG capture temporarily lost trusted touch geometry.
++    case inputSuspended
+     case pairingCode(PairingCode)
+     case pairingListenerReady(port: UInt16)
+     case pairRecordCommitted(
+@@ -53,6 +55,8 @@
+             "failed"
+         case .inputReady:
+             "input-ready"
++        case .inputSuspended:
++            "input-suspended"
+         case .pairingCode:
+             "pairing-code"
+         case .pairingListenerReady:
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/PairingOperation.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/PairingOperation.swift
+@@ -258,6 +258,7 @@
+         case .displayFirstFrame,
+              .displayGeometry,
+              .inputReady,
++             .inputSuspended,
+              .rsdReady,
+              .screenshot:
+             throw DeviceHubError.secureConnectionFailed
+--- a/Sources/DeviceHubLive/DeviceHubNativeEventDecoder.swift
++++ b/Sources/DeviceHubLive/DeviceHubNativeEventDecoder.swift
+@@ -193,6 +193,9 @@
+ 
+         case DH_EVENT_INPUT_READY:
+             return .event(.inputReady)
++
++        case DH_EVENT_INPUT_SUSPENDED:
++            return .event(.inputSuspended)
+ 
+         case DH_EVENT_DISPLAY_GEOMETRY:
+             return try .event(
