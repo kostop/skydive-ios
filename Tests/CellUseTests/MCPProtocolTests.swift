@@ -110,6 +110,8 @@ import Testing
     let tools = try #require((listJSON["result"] as? [String: Any])?["tools"] as? [[String: Any]])
     let names = Set(tools.compactMap { $0["name"] as? String })
     #expect(names.contains("skydive_send_prompt"))
+    #expect(names.contains("skydive_set_switch"))
+    #expect(names.contains("skydive_set_settings"))
     #expect(names.contains("skydive_status"))
     #expect(names.contains("skydive_start_session"))
     #expect(names.contains("skydive_stop_session"))

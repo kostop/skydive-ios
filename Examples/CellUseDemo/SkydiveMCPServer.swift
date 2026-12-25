@@ -269,7 +269,13 @@ final class SkydiveMCPServer {
     @ObservationIgnored private var promptInFlight = false
 
     init() {
-        self.enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        // Default to enabled on 127.0.0.1 loopback only (USB usbmuxd reachable,
+        // zero Wi-Fi/LAN exposure unless the user explicitly enables allowLAN).
+        if UserDefaults.standard.object(forKey: Self.enabledKey) == nil {
+            self.enabled = true
+        } else {
+            self.enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        }
         self.allowLAN = UserDefaults.standard.bool(forKey: Self.allowLANKey)
         let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
         self.port = (1024...65535).contains(savedPort) ? UInt16(savedPort) : MCPProtocol.defaultPort
@@ -390,6 +396,10 @@ final class SkydiveMCPServer {
 
     private func dispatchTool(name: String, args: MCPArguments) async -> MCPToolResult {
         switch name {
+        case "skydive_set_switch":
+            return await handleSetSwitch(args: args)
+        case "skydive_set_settings":
+            return handleSetSettings(args: args)
         case "skydive_status":
             return buildStatusResult()
         case "skydive_start_session":
@@ -409,6 +419,32 @@ final class SkydiveMCPServer {
         default:
             return .text("Unknown tool: \(name)", isError: true)
         }
+    }
+
+    private func handleSetSwitch(args: MCPArguments) async -> MCPToolResult {
+        guard let targetEnabled = args.bool("enabled") else {
+            return .text("Missing required boolean 'enabled' argument.", isError: true)
+        }
+        if targetEnabled {
+            return await handleStartSession(args: args)
+        }
+        guard let live else { return .text("Skydive not ready.", isError: true) }
+        if live.active {
+            live.stop("Stopped via MCP switch.", .stopped)
+        }
+        return buildStatusResult()
+    }
+
+    private func handleSetSettings(args: MCPArguments) -> MCPToolResult {
+        guard let live else { return .text("Skydive not ready.", isError: true) }
+        live.noteUserActivity(source: "mcp")
+        if let mute = args.bool("mic_muted") {
+            live.setMicMuted(mute)
+        }
+        if let idle = args.double("idle_sleep_seconds") {
+            live.idleSleepSeconds = idle
+        }
+        return buildStatusResult()
     }
 
     // MARK: - Tool Implementations

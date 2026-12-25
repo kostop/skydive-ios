@@ -855,6 +855,8 @@ private struct SkydiveMCPSettings: View {
                 }
             }
             Section("Available MCP Tools") {
+                Text("skydive_set_switch · Turn Skydive live switch ON / OFF directly")
+                Text("skydive_set_settings · Toggle mic mute & Auto-Sleep idle timeout")
                 Text("skydive_send_prompt · Send Chinese/English prompt & wait for replies")
                 Text("skydive_status · Inspect live session, phone & keyboard state")
                 Text("skydive_start_session / skydive_stop_session · Manage WebRTC session")

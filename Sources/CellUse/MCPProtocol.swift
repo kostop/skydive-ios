@@ -260,8 +260,17 @@ public enum MCPRouter {
                         ],
                         "wait_seconds": [
                             "type": "number",
-                            "description": "Max seconds to wait for Skydive to execute actions and reply (0 = return immediately after input.accepted). Default 25, max 120.",
-                            "default": 25,
+                            "description": "Max seconds to wait for Skydive to execute actions and reply (0 = return immediately after input.accepted). Default 30, max 150.",
+                            "default": 30,
+                        ],
+                        "wait_for_reply": [
+                            "type": "boolean",
+                            "description": "Set false to return immediately after Skydive accepts the prompt without waiting for completion. Default true.",
+                            "default": true,
+                        ],
+                        "timeout_seconds": [
+                            "type": "number",
+                            "description": "Alias for wait_seconds (0..150).",
                         ],
                         "auto_start": [
                             "type": "boolean",
@@ -280,6 +289,51 @@ public enum MCPRouter {
                         ],
                     ],
                     "required": ["prompt"],
+                ],
+            ],
+            [
+                "name": "skydive_set_switch",
+                "description": "Directly turn Skydive's live phone-control switch ON or OFF over MCP without touching WDA. When using the USB bridge, turning ON also wakes/launches the Skydive app if asleep; turning OFF stops the live session and releases phone control (optionally closing the app when close_app=true).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "enabled": [
+                            "type": "boolean",
+                            "description": "true to turn Skydive live phone control ON; false to turn it OFF and sleep.",
+                        ],
+                        "mute_mic": [
+                            "type": "boolean",
+                            "description": "When enabled=true, keep microphone muted for text/MCP prompts. Default true.",
+                            "default": true,
+                        ],
+                        "initial_prompt": [
+                            "type": "string",
+                            "description": "Optional initial instruction to execute immediately when turning ON.",
+                        ],
+                        "close_app": [
+                            "type": "boolean",
+                            "description": "When enabled=false in USB bridge mode, also terminate the Skydive app process after stopping the session. Default false.",
+                            "default": false,
+                        ],
+                    ],
+                    "required": ["enabled"],
+                ],
+            ],
+            [
+                "name": "skydive_set_settings",
+                "description": "Directly toggle Skydive runtime switches over MCP (microphone mute state and unified idle auto-sleep timeout).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "mic_muted": [
+                            "type": "boolean",
+                            "description": "Mute (true) or unmute (false) Skydive's microphone during an active session.",
+                        ],
+                        "idle_sleep_seconds": [
+                            "type": "number",
+                            "description": "Auto-sleep timeout in seconds when no voice, MCP, or keyboard input occurs (0 disables auto-sleep; otherwise clamped to 60..3600, default 300).",
+                        ],
+                    ],
                 ],
             ],
             [
