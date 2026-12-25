@@ -191,6 +191,9 @@ public final class CellUseRuntime {
                 }
                 try await Task.sleep(for: .milliseconds(35))
             }
+            // Immediately detach the lazy virtual USB keyboard so iOS restores
+            // the on-screen keyboard and Globe switcher right away.
+            try? await session.command(.releaseAllInput)
             return
         }
 
@@ -200,6 +203,7 @@ public final class CellUseRuntime {
         try await Task.sleep(for: .milliseconds(100))
         try await session.command(.keyTap(.character("v"), modifiers: [.command]))
         try await Task.sleep(for: .milliseconds(120))
+        try? await session.command(.releaseAllInput)
     }
 
     private static func shouldProbeCustomKeyboard() -> Bool {
@@ -218,10 +222,10 @@ public final class CellUseRuntime {
     private static func keyboardSwitchMaxDepth() -> Int {
         #if canImport(UIKit)
         if let keyboards = UserDefaults.standard.array(forKey: "AppleKeyboards") as? [String], !keyboards.isEmpty {
-            return min(max(keyboards.count + 1, 6), 10)
+            return min(max(keyboards.count + 1, 4), 6)
         }
         #endif
-        return 7
+        return 5
     }
 
     private static func switchToSkydiveKeyboard(
@@ -248,12 +252,16 @@ public final class CellUseRuntime {
                     }
                 }
                 try await session.command(.key(KeyCommand(key: .space, phase: .release, modifiers: [.control])))
+                // Detach the lazy virtual USB HID keyboard immediately before waiting:
+                // while an external HID keyboard stays attached, iOS suppresses the on-screen
+                // software keyboard and may not instantiate SkydiveKeyboard.appex.
+                try? await session.command(.releaseAllInput)
             } catch {
                 try? await session.command(.releaseAllInput)
                 return false
             }
-            // Allow cold-launching the SkydiveKeyboard extension (returns immediately once hello arrives).
-            if await bridge.waitUntilConnected(timeout: .milliseconds(950)) {
+            // Allow cold-launching the SkydiveKeyboard extension once the soft keyboard returns.
+            if await bridge.waitUntilConnected(timeout: .milliseconds(1100)) {
                 return true
             }
         }

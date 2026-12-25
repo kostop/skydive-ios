@@ -220,9 +220,9 @@ async def _usb_launch_or_kill_skydive(udid: str, bundle_id: str, *, kill: bool) 
     """Wakes/launches or terminates Skydive over USB CoreDevice RSD (never uses WDA)."""
     from pymobiledevice3.remote import userspace_tunnel
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
-    from pymobiledevice3.services.dvt.dvt_secure_socket_proxy import DvtSecureSocketProxyService
+    from pymobiledevice3.remote.core_device.app_service import AppServiceService
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
     from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
-    from pymobiledevice3.services.core_device.app_service import AppServiceService
     from pymobiledevice3.lockdown import create_using_usbmux
 
     lockdown = await create_using_usbmux(serial=udid or None)
@@ -237,7 +237,7 @@ async def _usb_launch_or_kill_skydive(udid: str, bundle_id: str, *, kill: bool) 
     try:
         rsd = await asyncio.wait_for(tunnel.aopen(), timeout=20.0)
         if kill:
-            async with DvtSecureSocketProxyService(rsd) as dvt:
+            async with DvtProvider(rsd) as dvt:
                 async with ProcessControl(dvt) as control:
                     pid = await control.process_identifier_for_bundle_identifier(bundle_id)
                     if not pid:

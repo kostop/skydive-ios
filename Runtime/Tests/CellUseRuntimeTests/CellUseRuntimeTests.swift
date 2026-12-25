@@ -94,6 +94,7 @@ private final class MockKeyboardPeer: @unchecked Sendable {
     private let conn: NWConnection
     private var buffer = Data()
     private var inserted: [String] = []
+    private var started = false
     private let lock = NSLock()
 
     init(port: UInt16) {
@@ -107,6 +108,13 @@ private final class MockKeyboardPeer: @unchecked Sendable {
     }
 
     func start() {
+        lock.lock()
+        if started {
+            lock.unlock()
+            return
+        }
+        started = true
+        lock.unlock()
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             if case .ready = state {
@@ -183,5 +191,51 @@ private final class MockKeyboardPeer: @unchecked Sendable {
         .keyTap(.character("a"), modifiers: []),
         .keyTap(.character("b"), modifiers: []),
         .keyTap(.return, modifiers: []),
+        .releaseAllInput,
     ])
+}
+
+@Test @MainActor func keyboardAutoSwitchDetachesVirtualHidBeforeWaitingForExtension() async throws {
+    let bridge = SkydiveKeyboardBridge(port: 0)
+    defer { bridge.stop() }
+    let port = try #require(await bridge.startAndWaitForPort(timeout: .seconds(3)))
+    #expect(port > 0)
+
+    let commands = Commands()
+    let peerBox = MockKeyboardPeer(port: port)
+    defer { peerBox.stop() }
+
+    // Simulate iOS: the keyboard extension only boots and connects AFTER ReleaseAllInput
+    // detaches the virtual USB HID keyboard so the soft keyboard reappears.
+    let owned = DeviceSession(
+        id: DeviceSessionID(rawValue: UUID()),
+        device: DeviceSummary(
+            id: DeviceID(rawValue: "fixture-switch"),
+            name: "FixtureSwitch",
+            productType: "Fixture",
+            operatingSystemVersion: nil,
+            pairingState: .paired,
+            reachability: .reachable
+        ),
+        events: AsyncThrowingStream { $0.finish() },
+        frames: AsyncStream { $0.finish() },
+        command: { cmd in
+            await commands.record(cmd)
+            if cmd == .releaseAllInput {
+                peerBox.start()
+            }
+        },
+        disconnect: {}
+    )
+    defer { Task { await owned.disconnect() } }
+
+    let sample = "你好世界测试文本"
+    try await CellUseRuntime.deliverText(sample, to: owned, bridge: bridge, allowKeyboardSwitch: true)
+    #expect(peerBox.receivedTexts == [sample])
+    let recorded = await commands.values
+    // Expect Ctrl+Space press -> Ctrl+Space release -> ReleaseAllInput (before waiting) -> final ReleaseAllInput.
+    let firstRelease = try #require(recorded.firstIndex(of: .releaseAllInput))
+    #expect(firstRelease >= 2)
+    #expect(recorded[0] == .key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
+    #expect(recorded[1] == .key(KeyCommand(key: .space, phase: .release, modifiers: [.control])))
 }

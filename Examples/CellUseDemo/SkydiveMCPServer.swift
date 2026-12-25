@@ -627,8 +627,8 @@ final class SkydiveMCPServer {
                 if let firstReplyAt, (now - firstReplyAt) >= 2.0, idleFor >= 2.0 {
                     break
                 }
-                // If actions ran and the device has been quiet for 8s, return cleanly.
-                if actionsDone > 0 && idleFor >= 8.0 {
+                // If actions ran and the device has been quiet for 12s, return cleanly.
+                if actionsDone > 0 && idleFor >= 12.0 {
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(250))
@@ -638,8 +638,15 @@ final class SkydiveMCPServer {
         let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1000)
         let actionsExecuted = max(0, live.inputs - startInputs)
         let collected = live.notes(after: startNoteSeq)
-        let replies = collected.filter { $0.kind == "reply" || $0.kind == "help" }.map { "[\($0.kind)] \($0.text)" }
-        let progress = collected.filter { $0.kind == "progress" || $0.kind == "done" }.map { $0.text }
+        let isTransientHelp: (GlideLive.CapturedNote) -> Bool = { note in
+            note.kind == "help" && note.text.localizedCaseInsensitiveContains("waiting for the screen to settle")
+        }
+        let replies = collected
+            .filter { ($0.kind == "reply" || $0.kind == "help") && !isTransientHelp($0) }
+            .map { "[\($0.kind)] \($0.text)" }
+        let progress = collected
+            .filter { $0.kind == "progress" || $0.kind == "done" || isTransientHelp($0) }
+            .map { $0.text }
 
         let summary: [String: Any] = [
             "accepted": true,
