@@ -48,6 +48,7 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
     private var connections: [UUID: ConnectionState] = [:]
     private var activeConnectionID: UUID?
     private var everConnected = false
+    private var lastCommandTimestamp: Double = 0
     private var pendingAcks: [String: CheckedContinuation<Void, Error>] = [:]
     private var readyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
@@ -118,6 +119,11 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
 
     public var hasEverConnected: Bool {
         queue.sync { everConnected }
+    }
+
+    /// Monotonic `systemUptime` of the most recent keyboard command sent over the bridge.
+    public var lastCommandAt: Double {
+        queue.sync { lastCommandTimestamp }
     }
 
     public var boundPort: UInt16 {
@@ -192,6 +198,7 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
                         continuation.resume(throwing: BridgeError.notConnected)
                         return
                     }
+                    self.lastCommandTimestamp = ProcessInfo.processInfo.systemUptime
                     self.pendingAcks[jobID] = continuation
                     state.connection.send(content: wireBytes, completion: .contentProcessed { [weak self] error in
                         guard error != nil, let bridge = self else { return }

@@ -71,9 +71,73 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private(set) var micMuted = false
     private(set) var message = ""
     private(set) var note: SessionNote?
+    static let idleSleepDefaultsKey = "skydive.idleSleepSeconds"
+
     private(set) var lastActivityAt: Double = 0
+    private(set) var lastActivitySource: String = ""
+    private var idlePolicy = IdleSleepPolicy(
+        timeoutSeconds: GlideLive.loadIdleSleepSeconds(),
+        startedAt: 0,
+        source: "start"
+    )
+    private var idleWatchdog: Task<Void, Never>?
     private(set) var noteLog: [CapturedNote] = []
     private var nextNoteSequence = 0
+
+    static func loadIdleSleepSeconds() -> Double {
+        if UserDefaults.standard.object(forKey: idleSleepDefaultsKey) == nil {
+            return IdleSleepPolicy.defaultTimeoutSeconds
+        }
+        return IdleSleepPolicy.sanitizeTimeout(UserDefaults.standard.double(forKey: idleSleepDefaultsKey))
+    }
+
+    var idleSleepSeconds: Double {
+        get { idlePolicy.timeoutSeconds }
+        set {
+            let clean = IdleSleepPolicy.sanitizeTimeout(newValue)
+            idlePolicy.setTimeout(clean)
+            UserDefaults.standard.set(clean, forKey: Self.idleSleepDefaultsKey)
+        }
+    }
+
+    var idleRemainingSeconds: Double? {
+        guard active else { return nil }
+        var effective = idlePolicy
+        let kbAt = SkydiveKeyboardBridge.shared.lastCommandAt
+        if kbAt > effective.lastActivityAt {
+            effective.recordActivity(at: kbAt, source: "keyboard")
+        }
+        return effective.remainingSeconds(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func noteUserActivity(source: String, at now: Double = ProcessInfo.processInfo.systemUptime) {
+        idlePolicy.recordActivity(at: now, source: source)
+        lastActivityAt = idlePolicy.lastActivityAt
+        lastActivitySource = idlePolicy.lastActivitySource
+    }
+
+    private func startIdleWatchdog(generation id: UUID) {
+        idleWatchdog?.cancel()
+        idleWatchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard let self, self.active, self.generation == id else { return }
+                let timeout = Self.loadIdleSleepSeconds()
+                self.idlePolicy.setTimeout(timeout)
+                guard timeout > 0 else { continue }
+                let kbAt = SkydiveKeyboardBridge.shared.lastCommandAt
+                if kbAt > self.idlePolicy.lastActivityAt {
+                    self.noteUserActivity(source: "keyboard", at: kbAt)
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                if self.idlePolicy.shouldSleep(at: now) {
+                    let label = IdleSleepPolicy.formatDuration(timeout)
+                    self.stop("Auto-sleep: no voice, MCP, or keyboard input for \(label).", .idleTimeout)
+                    return
+                }
+            }
+        }
+    }
     private var pendingInitialPrompt: String?
     private var sessionReadyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var pendingInputAcks: [String: CheckedContinuation<Void, Error>] = [:]
@@ -84,7 +148,11 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     private func recordCapturedNote(_ note: SessionNote, at: Double) {
         nextNoteSequence += 1
-        lastActivityAt = max(lastActivityAt, at)
+        if note.kind == .reply || note.kind == .done {
+            noteUserActivity(source: "reply", at: at)
+        } else {
+            lastActivityAt = max(lastActivityAt, at)
+        }
         noteLog.append(CapturedNote(sequence: nextNoteSequence, kind: note.kind.rawValue, text: note.text, at: at))
         if noteLog.count > 60 {
             noteLog.removeFirst(noteLog.count - 60)
@@ -261,6 +329,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     func setMicMuted(_ muted: Bool) {
         guard micMuted != muted else { return }
         micMuted = muted
+        noteUserActivity(source: "mic")
         if streaming {
             microphone?.isEnabled = !muted
             monitorAudio()
@@ -271,6 +340,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         guard connected, !armed,
               (allowBackground || (!leftApp && !model.backgrounded)),
               let device, model.session?.id == device.id else { return }
+        noteUserActivity(source: "resume")
         transition = UUID()
         needsUnmute = false
         paused = false
@@ -354,6 +424,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     needsUnmute = true
                     message = "Skydive’s microphone is muted."
                     return
+                }
+                if let snap = capture?.waveformSnapshot, IdleSleepPolicy.hasVoiceActivity(waveformSnapshot: snap) {
+                    noteUserActivity(source: "voice")
                 }
                 var measured = counters
                 measured.rawSignal = capture?.hasSignal
@@ -475,6 +548,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         armed = false; paused = false; pendingInitialPrompt = nil
         resolveSessionReadyWaiters(false)
         failAllInputAcks(GlideError(reason.isEmpty ? "Session ended." : reason))
+        idleWatchdog?.cancel(); idleWatchdog = nil
         audioMonitor?.cancel(); audioMonitor = nil; audioReady = false
         microphone?.isEnabled = false; microphone = nil
         transition = UUID()
@@ -520,13 +594,16 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         SkydiveKeyboardBridge.shared.setSessionActive(true)
         frameModel = model
         origin = ProcessInfo.processInfo.systemUptime
+        idlePolicy = IdleSleepPolicy(timeoutSeconds: Self.loadIdleSleepSeconds(), startedAt: origin, source: "start")
         lastActivityAt = origin
+        lastActivitySource = "start"
         noteLog.removeAll()
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast
         leftApp = model.backgrounded; checking = false; inputs = 0; receipts.removeAll()
         originalSize = CGSize(width:frame.image.width,height:frame.image.height)
         cursor = GlideCursor(width:720,height:2*Int((360*originalSize.height/originalSize.width).rounded()))
         let id = generation
+        startIdleWatchdog(generation: id)
         feedback = NavigationFeedback()
         diagnostics.start(at:origin,tappedAt:tappedAt)
         usageAccount = account
@@ -609,7 +686,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             "submission_id": submissionID,
         ]
         let data = try JSONSerialization.data(withJSONObject: payload)
-        lastActivityAt = ProcessInfo.processInfo.systemUptime
+        noteUserActivity(source: "keyboard")
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 self.pendingInputAcks[eventID] = continuation
@@ -632,7 +709,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 pending.resume(throwing: CancellationError())
             }
         }
-        lastActivityAt = ProcessInfo.processInfo.systemUptime
+        noteUserActivity(source: "keyboard")
         return eventID
     }
 
@@ -916,7 +993,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             resolveSessionReadyWaiters(true)
             return
         case "input.accepted":
-            lastActivityAt = arrival
+            noteUserActivity(source: "prompt", at: arrival)
             if let clientEventID = event["client_event_id"] as? String,
                let pending = pendingInputAcks.removeValue(forKey: clientEventID) {
                 pending.resume(returning: ())
@@ -943,7 +1020,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             failure = .serviceEnded
             throw GlideError("Skydive ended the session.")
         case "computer.commands":
-            lastActivityAt = arrival
+            noteUserActivity(source: "action", at: arrival)
             diagnostics.batch()
         default: return
         }
@@ -1191,7 +1268,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 diagnostics.record(actionKind,outcome,since:began,arrival:arrival,scroll:scrollStep,
                                    link:linkPath,pickupMs:pickupMs,serviceMs:serviceMs)
                 if inputs > before && streaming {
-                    lastActivityAt = ProcessInfo.processInfo.systemUptime
+                    noteUserActivity(source: "action")
                     activity.performedAction()
                     lastHelp = nil
                     if note?.kind == .help || note?.kind == .done { display(nil) }

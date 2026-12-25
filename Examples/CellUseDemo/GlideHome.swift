@@ -1,3 +1,4 @@
+import CellUse
 import CellUseRuntime
 import SwiftUI
 import SafariServices
@@ -220,6 +221,9 @@ struct GlideHome: View {
                         TextField("Send text prompt…",text:$typedPrompt)
                             .textFieldStyle(.plain)
                             .submitLabel(.send)
+                            .onChange(of:typedPrompt) { _, newValue in
+                                if !newValue.isEmpty { live.noteUserActivity(source:"keyboard") }
+                            }
                             .onSubmit { submitTypedPrompt() }
                         Button {
                             submitTypedPrompt()
@@ -311,7 +315,7 @@ struct GlideHome: View {
             }.presentationDetents([.medium,.large])
         }
         .sheet(isPresented:$settings) {
-            SkydiveSettings(model:model,account:account,diagnostics:live.diagnostics,mcp:mcp)
+            SkydiveSettings(model:model,account:account,live:live,diagnostics:live.diagnostics,mcp:mcp)
                 .onDisappear { if !account.signedIn { problem = "" } }
         }
         .sheet(isPresented:$setup) {
@@ -383,12 +387,14 @@ struct GlideHome: View {
 private struct SkydiveSettings: View {
     let model: ProbeModel
     let account: GlideAccount
+    let live: GlideLive
     let diagnostics: GlideDiagnostics
     let mcp: SkydiveMCPServer
     @Environment(\.dismiss) private var dismiss
     @AppStorage("skydive.shareConsent.v2") private var consent = true
     @AppStorage("launch.disabled") private var launchDisabled = false
     @AppStorage("launch.alarmRoutine") private var alarmRoutine = true
+    @AppStorage(GlideLive.idleSleepDefaultsKey) private var idleSleepSeconds = IdleSleepPolicy.defaultTimeoutSeconds
     @State private var checkingPhone = false
     @State private var screenCheck = ""
     @State private var confirmSignOut = false
@@ -451,6 +457,21 @@ private struct SkydiveSettings: View {
                     Button { destination = .usage } label: {
                         Label("Usage & history",systemImage:"chart.bar")
                     }
+                }
+                Section("Auto-Sleep") {
+                    Picker("Idle timeout",selection:$idleSleepSeconds) {
+                        Text("Off").tag(0.0)
+                        Text("3 minutes").tag(180.0)
+                        Text("5 minutes (Default)").tag(300.0)
+                        Text("10 minutes").tag(600.0)
+                        Text("15 minutes").tag(900.0)
+                        Text("30 minutes").tag(1800.0)
+                    }
+                    .onChange(of:idleSleepSeconds) { _, newValue in
+                        live.idleSleepSeconds = newValue
+                    }
+                } footer: {
+                    Text("Automatically stops the live session, microphone, and phone control when there is no voice, MCP, or keyboard input for the chosen time. If MCP Server is enabled, a new MCP prompt wakes it again.")
                 }
                 Section {
                     Toggle("Open apps directly",isOn:Binding(get:{ !launchDisabled },set:{ launchDisabled = !$0 }))

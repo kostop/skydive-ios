@@ -437,6 +437,9 @@ final class SkydiveMCPServer {
             "latestNote": live.note?.text ?? "",
             "latestNoteKind": live.note?.kind.rawValue ?? "",
             "promptInFlight": promptInFlight,
+            "idleSleepSeconds": live.idleSleepSeconds,
+            "idleRemainingSeconds": live.idleRemainingSeconds.map { Int($0.rounded()) } ?? -1,
+            "lastActivitySource": live.lastActivitySource,
         ]
         return jsonToolResult(payload)
     }
@@ -446,6 +449,7 @@ final class SkydiveMCPServer {
         let initialPrompt = args.string("initial_prompt")?.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             try await ensureLiveSession(muteMic: muteMic, initialPrompt: initialPrompt?.isEmpty == true ? nil : initialPrompt)
+            live?.noteUserActivity(source: "mcp")
             return buildStatusResult()
         } catch {
             return .text("Failed to start Skydive session: \(error.localizedDescription)", isError: true)
@@ -461,6 +465,7 @@ final class SkydiveMCPServer {
     private func handlePause() -> MCPToolResult {
         guard let live else { return .text("Skydive not ready.", isError: true) }
         guard live.streaming else { return .text("Skydive is not currently streaming.") }
+        live.noteUserActivity(source: "mcp")
         live.pause()
         return .text("Skydive session paused.")
     }
@@ -468,6 +473,7 @@ final class SkydiveMCPServer {
     private func handleResume(args: MCPArguments) -> MCPToolResult {
         guard let model, let live else { return .text("Skydive not ready.", isError: true) }
         guard live.connected else { return .text("No active Skydive session to resume.", isError: true) }
+        live.noteUserActivity(source: "mcp")
         if let mute = args.bool("mute_mic") {
             live.setMicMuted(mute)
         }
@@ -519,7 +525,9 @@ final class SkydiveMCPServer {
             return .text("Skydive controllers not attached yet.", isError: true)
         }
 
-        let waitSeconds = max(0, min(args.double("wait_seconds") ?? 25, 120))
+        let waitForReply = args.bool("wait_for_reply") ?? true
+        let requestedWait = args.double("wait_seconds") ?? args.double("timeout_seconds") ?? 30
+        let waitSeconds = waitForReply ? max(0, min(requestedWait, 150)) : 0
         let autoStart = args.bool("auto_start") ?? true
         let muteMic = args.bool("mute_mic") ?? true
         let includeScreenshot = args.bool("include_screenshot") ?? false
@@ -544,13 +552,16 @@ final class SkydiveMCPServer {
                 }
                 // Start session with the prompt included directly in session.input.
                 try await ensureLiveSession(muteMic: muteMic, initialPrompt: prompt)
+                live.noteUserActivity(source: "mcp")
                 sentViaInitialOffer = true
             } else {
+                live.noteUserActivity(source: "mcp")
                 if live.paused {
                     live.setMicMuted(muteMic)
                     live.resume(model, allowBackground: true)
                 }
                 acceptedEventID = try await live.sendTextPrompt(prompt, ackTimeout: .seconds(8))
+                live.noteUserActivity(source: "mcp")
             }
         } catch {
             return .text("Failed to submit prompt to Skydive: \(error.localizedDescription)", isError: true)
@@ -562,7 +573,14 @@ final class SkydiveMCPServer {
             while ProcessInfo.processInfo.systemUptime < deadline {
                 if Task.isCancelled || !live.active { break }
                 let newNotes = live.notes(after: startNoteSeq)
-                let replyNotes = newNotes.filter { $0.kind == "reply" || $0.kind == "help" }
+                // Ignore transient local navigation hints like "Waiting for the screen to settle."
+                let replyNotes = newNotes.filter { note in
+                    if note.kind == "reply" { return true }
+                    if note.kind == "help" {
+                        return !note.text.localizedCaseInsensitiveContains("waiting for the screen to settle")
+                    }
+                    return false
+                }
                 if !replyNotes.isEmpty && firstReplyAt == nil {
                     firstReplyAt = ProcessInfo.processInfo.systemUptime
                 }
@@ -573,8 +591,8 @@ final class SkydiveMCPServer {
                 if let firstReplyAt, (now - firstReplyAt) >= 2.0, idleFor >= 2.0 {
                     break
                 }
-                // If actions ran and the device has been quiet for 4.5s, return cleanly.
-                if actionsDone > 0 && idleFor >= 4.5 {
+                // If actions ran and the device has been quiet for 8s, return cleanly.
+                if actionsDone > 0 && idleFor >= 8.0 {
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(250))

@@ -3,7 +3,7 @@ import Foundation
 // Keep timings, app build and fixed categories only. No command payloads or message text.
 struct GlideReport: Codable, Sendable {
     enum End: String, Codable {
-        case stopped, setupInterrupted, connectionFailed, phoneDisconnected, channelClosed
+        case stopped, idleTimeout, setupInterrupted, connectionFailed, phoneDisconnected, channelClosed
         case serviceEnded, serviceError, confirmation, safetyBlocked, hangup, invalidEvent, replyFailed
     }
     enum Kind: String, Codable {
