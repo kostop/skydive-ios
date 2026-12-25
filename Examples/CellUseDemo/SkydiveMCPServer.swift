@@ -81,13 +81,12 @@ private final class MCPHTTPTransport: @unchecked Sendable {
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
         }
         do {
+            // Bind pure TCP directly (never attach an NWListener.Service Bonjour record
+            // here: iOS rejects undeclared Bonjour types with PolicyDenied and kills the
+            // entire TCP listener when Allow LAN is toggled on).
             let newListener = allowLAN
                 ? try NWListener(using: params, on: nwPort)
                 : try NWListener(using: params)
-            if allowLAN {
-                // Advertise on local Wi-Fi via Bonjour only when allowLAN is explicitly enabled.
-                newListener.service = NWListener.Service(name: "SkydiveMCP", type: "_skydive-mcp._tcp")
-            }
             let lid = UUID()
             self.listener = newListener
             self.listenerID = lid
@@ -100,6 +99,9 @@ private final class MCPHTTPTransport: @unchecked Sendable {
                     self.retryWork?.cancel()
                     self.retryWork = nil
                     self.onState(true, "")
+                case let .waiting(error):
+                    self.isListening = false
+                    self.onState(false, "Waiting: \(error.localizedDescription)")
                 case let .failed(error):
                     self.isListening = false
                     self.listener?.cancel()
@@ -323,6 +325,7 @@ final class SkydiveMCPServer {
     private(set) var requestCount = 0
     private(set) var token: String
     private(set) var activePromptSummary = ""
+    private(set) var detectedLANIP: String?
 
     @ObservationIgnored private let sessionID = UUID().uuidString.lowercased()
     @ObservationIgnored private var transport: MCPHTTPTransport?
@@ -345,6 +348,7 @@ final class SkydiveMCPServer {
         let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
         self.port = (1024...65535).contains(savedPort) ? UInt16(savedPort) : MCPProtocol.defaultPort
         self.token = MCPTokenStore.loadOrCreate()
+        self.detectedLANIP = Self.localIPv4Address()
     }
 
     func attach(model: ProbeModel, account: GlideAccount, live: GlideLive) {
@@ -355,7 +359,12 @@ final class SkydiveMCPServer {
         applySettings()
     }
 
+    func refreshNetworkInfo() {
+        detectedLANIP = Self.localIPv4Address()
+    }
+
     func ensureListening() {
+        refreshNetworkInfo()
         guard enabled else { return }
         if transport == nil {
             applySettings()
@@ -395,6 +404,7 @@ final class SkydiveMCPServer {
     }
 
     func applySettings() {
+        refreshNetworkInfo()
         guard enabled else {
             transport?.stop()
             transport = nil
@@ -422,8 +432,11 @@ final class SkydiveMCPServer {
     }
 
     var endpointURL: String {
-        if allowLAN, let ip = Self.localIPv4Address() {
-            return "http://\(ip):\(port)/mcp"
+        if allowLAN {
+            if let ip = detectedLANIP ?? Self.localIPv4Address() {
+                return "http://\(ip):\(port)/mcp"
+            }
+            return "http://<no-wifi-ip>:\(port)/mcp"
         }
         return "http://127.0.0.1:\(port)/mcp"
     }
@@ -467,7 +480,8 @@ final class SkydiveMCPServer {
             guard rc == 0 else { continue }
             let end = host.firstIndex(of: 0) ?? host.endIndex
             let ip = String(decoding: host[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            if ip.hasPrefix("169.254.") || ip.hasPrefix("10.7.") { continue }
+            if ip.hasPrefix("169.254.") || ip.hasPrefix("10.7.") || ip.hasPrefix("127.") { continue }
+            if name.hasPrefix("pdp_ip") { continue }
             if name == "en0" { return ip }
             if fallback == nil { fallback = ip }
         }

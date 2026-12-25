@@ -828,6 +828,25 @@ private struct SkydiveMCPSettings: View {
                     Text(mcp.running ? "Listening on \(mcp.endpointURL)" : (mcp.enabled ? "Not listening" : "Disabled"))
                         .font(.subheadline)
                 }
+                LabeledContent("Endpoint",value:mcp.endpointURL)
+                    .font(.footnote.monospaced())
+                HStack {
+                    LabeledContent("Wi-Fi IP",value:mcp.detectedLANIP ?? "Not connected")
+                        .font(.footnote.monospaced())
+                    Button {
+                        mcp.refreshNetworkInfo()
+                    } label: {
+                        Image(systemName:"arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                Button {
+                    UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier:mcp.endpointURL]],
+                        options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(120)])
+                    copiedNotice = "Copied \(mcp.endpointURL)"
+                } label: {
+                    Label("Copy endpoint URL",systemImage:"link")
+                }
                 if !mcp.lastError.isEmpty {
                     Text(mcp.lastError).font(.caption).foregroundStyle(.red)
                 }
@@ -889,7 +908,10 @@ private struct SkydiveMCPSettings: View {
             .font(.caption)
         }
         .navigationTitle("MCP Server")
-        .onAppear { portText = "\(mcp.port)" }
+        .onAppear {
+            portText = "\(mcp.port)"
+            mcp.refreshNetworkInfo()
+        }
         .confirmationDialog("Rotate MCP Bearer token?",isPresented:$confirmRotate,titleVisibility:.visible) {
             Button("Rotate token",role:.destructive) {
                 mcp.rotateToken()
