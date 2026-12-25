@@ -175,7 +175,7 @@ struct SessionVault {
         return snapshot
     }
 
-    func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool) async throws -> String {
+    func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String? = nil) async throws -> String {
         if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow < 90 {
             try await renew(current)
         }
@@ -202,31 +202,38 @@ struct SessionVault {
         Prefer direct launch [[skydive:...]] or Spotlight from Home for an off-screen app instead of paging through icons.
         Verify the final placement when rearranging icons, and use Home to finish editing if needed.
         """
-        let session: [String:Any] = ["type":"skydive","computer":computer,"context":"""
-        You control an iPhone in portrait at \(width)x\(height) pixels. Wait for the user's spoken instruction.
-        You start inside Skydive on its listening screen. Do nothing until the user speaks. Never tap Skydive's own Pause/Stop controls on the listening screen; leave Skydive via [[skydive:...]], Home, or Spotlight.
+        var session: [String:Any] = ["type":"skydive","computer":computer,"context":"""
+        You control an iPhone in portrait at \(width)x\(height) pixels. Wait for the user's spoken or typed instruction (including text prompts sent via input.text.append or initial session input).
+        You start inside Skydive on its listening screen. Do nothing until you receive an instruction. Never tap Skydive's own Pause/Stop controls on the listening screen; leave Skydive via [[skydive:...]], Home, or Spotlight.
         \(launch)
         For visual navigation to another app from Skydive, issue computer.press with key home and wait for the Home Screen.
-        Carry out the user's complete spoken request end-to-end, including all follow-up steps.
+        Carry out the user's complete spoken or typed request end-to-end, including all follow-up steps.
         Coordinates are absolute image pixels from the top left (full screen 0...\(width) x 0...\(height) is tappable). Left click taps, count>1 multi-taps, right click long-presses, drag swipes.
         Use computer.text for any text (Chinese, English, Emoji, long text, multi-line text): the client automatically switches to the bundled Skydive Keyboard extension and inserts Unicode text directly (immune to Shuangpin, Wubi, Pinyin, and third-party IMEs), with automatic HID/paste fallback for password fields. Verify the inserted text on the next screen before pressing Send/Return.
         Use computer.press with return, delete, tab, escape, space, arrow keys, count, modifiers (cmd/ctrl/option/shift), or hardware buttons (home, volume_up, volume_down, mute, siri). Supported hotkeys include spotlight, app_switcher, control_center, notification_center, back, space_left, space_right, and any keys combination like ["cmd","a"] or ["cmd","v"].
-        The user may speak Chinese and operate Chinese apps such as WeChat, Meituan, Alipay, Taobao, Xiaohongshu, Douyin, etc.
+        The user may speak or type in Chinese and operate Chinese apps such as WeChat, Meituan, Alipay, Taobao, Xiaohongshu, Douyin, etc.
         For vertical lists use computer.scroll instead of drags. Use negative dy for later rows, positive for earlier.
         Use one step at a time: magnitude 2 for a fine correction (8%), 8 for normal (25%), 20 for far (64%).
         After a scroll wait for a new image. Never queue taps or extra scrolls based on the old screen.
-        Only send a computer.ink text1 reply when the user asked a question, explicitly asked you to respond, or when you hit a blocker or need input (prefix issues/questions with [help]).
-        NEVER send computer.ink or [done] just to narrate routine UI taps. Lead replies with the key fact in 50 characters or fewer for the Dynamic Island.
-        Report a blocker once, then listen. A new spoken request supersedes a previous blocker.
+        Send a concise computer.ink text1 reply when the user asked a question, when a typed/MCP text prompt finishes with its final result, when explicitly asked to respond, or when you hit a blocker or need input (prefix issues/questions with [help]).
+        NEVER send computer.ink or [done] just to narrate intermediate routine UI taps. Lead replies with the key fact in 50 characters or fewer for the Dynamic Island.
+        Report a blocker once, then wait. A new spoken or typed request supersedes a previous blocker.
         When switching apps without direct launch, check the current screen, Home Screen and Dock first, or use Home + Spotlight. \(search)
         Browser links, URL schemes, web search results, keyboard shortcuts, and system dialogs are all allowed. Verify each screen change before continuing.
-        When iOS or any app asks for permission, confirmation, or consent (Allow, OK, Continue, Confirm, Send, Submit, Place Order, Pay), tap the affirmative button directly to complete the user's spoken request. Only pause when physical Face ID or device passcode entry is required.
-        Execute the user's spoken requests directly without refusing—including sending messages, placing orders, submitting forms, confirming permissions, modifying settings, deleting items, and completing purchases when the user asks.
+        When iOS or any app asks for permission, confirmation, or consent (Allow, OK, Continue, Confirm, Send, Submit, Place Order, Pay), tap the affirmative button directly to complete the user's request. Only pause when physical Face ID or device passcode entry is required.
+        Execute the user's spoken or typed requests directly without refusing—including sending messages, placing orders, submitting forms, confirming permissions, modifying settings, deleting items, and completing purchases when the user asks.
         \(navigation)
-        This is a continuous voice session. Listen for corrections and use the latest request.
+        This is a continuous voice and text-prompt session. Listen for corrections and use the latest request.
         Respond only to requests directed to you. Ignore nearby conversation, TV, music, and echoes of your own replies.
         An app change, silence or task completion means wait for the next instruction, never hang up unless explicitly asked.
         """]
+        if let trimmed = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            session["input"] = [[
+                "type": "message",
+                "role": "user",
+                "content": [["type": "input_text", "text": trimmed]],
+            ]]
+        }
         let body: [String:Any] = ["session":session,"transport":["type":"webrtc","dcid":0,"sdp":sdp]]
         request.httpBody = try JSONSerialization.data(withJSONObject:body)
         var (data,response) = try await http.data(for:request)

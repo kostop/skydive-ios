@@ -1,0 +1,142 @@
+import Foundation
+import Testing
+@testable import CellUse
+
+@Test func httpParserHandlesFragmentationHeadersAndLimits() throws {
+    let body = #"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+    let raw = "POST /mcp?v=1 HTTP/1.1\r\nHost: 127.0.0.1:47892\r\nAuthorization: Bearer secret-123\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+    let fullData = Data(raw.utf8)
+
+    // Partial header and partial body both report incomplete.
+    #expect(MCPHTTPParser.parse(fullData.prefix(20)) == .incomplete)
+    #expect(MCPHTTPParser.parse(fullData.prefix(fullData.count - 3)) == .incomplete)
+
+    guard case let .request(req) = MCPHTTPParser.parse(fullData) else {
+        Issue.record("Expected parsed HTTP request")
+        return
+    }
+    #expect(req.method == "POST")
+    #expect(req.path == "/mcp")
+    #expect(req.header("authorization") == "Bearer secret-123")
+    #expect(String(data: req.body, encoding: .utf8) == body)
+
+    // Oversized Content-Length is rejected before waiting for body bytes.
+    let tooBig = Data("POST /mcp HTTP/1.1\r\nContent-Length: 9999999\r\n\r\n".utf8)
+    #expect(MCPHTTPParser.parse(tooBig) == .error(status: 413, reason: "Payload Too Large"))
+}
+
+@Test func bearerAuthChecksExactTokenAndRejectsMissingOrWrongTokens() {
+    #expect(MCPAuth.matches(authorizationHeader: "Bearer tok_abc123", expectedToken: "tok_abc123"))
+    #expect(MCPAuth.matches(authorizationHeader: "bearer tok_abc123", expectedToken: "tok_abc123"))
+    #expect(!MCPAuth.matches(authorizationHeader: "Bearer tok_abc124", expectedToken: "tok_abc123"))
+    #expect(!MCPAuth.matches(authorizationHeader: "Basic tok_abc123", expectedToken: "tok_abc123"))
+    #expect(!MCPAuth.matches(authorizationHeader: nil, expectedToken: "tok_abc123"))
+    #expect(!MCPAuth.matches(authorizationHeader: "Bearer ", expectedToken: ""))
+}
+
+@Test func mcpRouterHandlesHealthzAuthInitializeListAndToolCalls() async throws {
+    let token = "test-secret-token-xyz"
+    let sid = "sess-42"
+
+    // Unauthenticated healthz succeeds without leaking secrets.
+    let healthResp = await MCPRouter.handleHTTP(
+        MCPHTTPRequest(method: "GET", path: "/healthz", headers: [:], body: Data()),
+        expectedToken: token,
+        sessionID: sid,
+        callTool: { _, _ in .text("unused") }
+    )
+    #expect(healthResp.status == 200)
+    let healthJSON = try #require(try JSONSerialization.jsonObject(with: healthResp.body) as? [String: Any])
+    #expect(healthJSON["ok"] as? Bool == true)
+
+    // Unauthorized POST /mcp returns 401.
+    let unauthResp = await MCPRouter.handleHTTP(
+        MCPHTTPRequest(method: "POST", path: "/mcp", headers: [:], body: Data(#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.utf8)),
+        expectedToken: token,
+        sessionID: sid,
+        callTool: { _, _ in .text("unused") }
+    )
+    #expect(unauthResp.status == 401)
+
+    let authHeaders = ["authorization": "Bearer \(token)"]
+
+    // initialize
+    let initResp = await MCPRouter.handleHTTP(
+        MCPHTTPRequest(
+            method: "POST",
+            path: "/mcp",
+            headers: authHeaders,
+            body: Data(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#.utf8)
+        ),
+        expectedToken: token,
+        sessionID: sid,
+        callTool: { _, _ in .text("unused") }
+    )
+    #expect(initResp.status == 200)
+    #expect(initResp.headers["Mcp-Session-Id"] == sid)
+    let initJSON = try #require(try JSONSerialization.jsonObject(with: initResp.body) as? [String: Any])
+    let initResult = try #require(initJSON["result"] as? [String: Any])
+    #expect(initResult["protocolVersion"] as? String == "2025-03-26")
+
+    // notifications/initialized (no id -> 202 empty)
+    let notifResp = await MCPRouter.handleHTTP(
+        MCPHTTPRequest(
+            method: "POST",
+            path: "/mcp",
+            headers: authHeaders,
+            body: Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8)
+        ),
+        expectedToken: token,
+        sessionID: sid,
+        callTool: { _, _ in .text("unused") }
+    )
+    #expect(notifResp.status == 202)
+    #expect(notifResp.body.isEmpty)
+
+    // tools/list includes skydive_send_prompt and skydive_screenshot
+    let listResp = await MCPRouter.handleHTTP(
+        MCPHTTPRequest(
+            method: "POST",
+            path: "/mcp",
+            headers: authHeaders,
+            body: Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8)
+        ),
+        expectedToken: token,
+        sessionID: sid,
+        callTool: { _, _ in .text("unused") }
+    )
+    #expect(listResp.status == 200)
+    let listJSON = try #require(try JSONSerialization.jsonObject(with: listResp.body) as? [String: Any])
+    let tools = try #require((listJSON["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+    let names = Set(tools.compactMap { $0["name"] as? String })
+    #expect(names.contains("skydive_send_prompt"))
+    #expect(names.contains("skydive_status"))
+    #expect(names.contains("skydive_start_session"))
+    #expect(names.contains("skydive_stop_session"))
+    #expect(names.contains("skydive_screenshot"))
+
+    // tools/call dispatches arguments and returns text + image blocks
+    let callBody = Data(#"{"jsonrpc":"2.0","id":"req-9","method":"tools/call","params":{"name":"skydive_send_prompt","arguments":{"prompt":"打开微信","wait_seconds":10}}}"#.utf8)
+    let callResp = await MCPRouter.handleHTTP(
+        MCPHTTPRequest(method: "POST", path: "/mcp", headers: authHeaders, body: callBody),
+        expectedToken: token,
+        sessionID: sid,
+        callTool: { name, args in
+            let prompt = args.string("prompt") ?? ""
+            return MCPToolResult(content: [
+                .text("ran \(name): \(prompt)"),
+                .image(base64: "AAAA", mimeType: "image/jpeg"),
+            ])
+        }
+    )
+    #expect(callResp.status == 200)
+    let callJSON = try #require(try JSONSerialization.jsonObject(with: callResp.body) as? [String: Any])
+    #expect(callJSON["id"] as? String == "req-9")
+    let callResult = try #require(callJSON["result"] as? [String: Any])
+    #expect(callResult["isError"] as? Bool == false)
+    let content = try #require(callResult["content"] as? [[String: Any]])
+    #expect(content.count == 2)
+    #expect(content[0]["text"] as? String == "ran skydive_send_prompt: 打开微信")
+    #expect(content[1]["type"] as? String == "image")
+    #expect(content[1]["mimeType"] as? String == "image/jpeg")
+}

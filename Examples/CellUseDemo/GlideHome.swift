@@ -21,6 +21,9 @@ struct GlideHome: View {
     @State private var model = ProbeModel()
     @State private var account = GlideAccount()
     @State private var live = GlideLive()
+    @State private var mcp = SkydiveMCPServer()
+    @State private var typedPrompt = ""
+    @State private var sendingPrompt = false
     @AppStorage("glide.connectedOnce") private var returning = false
     @State private var reconnect: Task<Void,Never>?
     private var canStart: Bool { returning || model.phoneReady }
@@ -197,13 +200,39 @@ struct GlideHome: View {
                     ProgressView().padding(.top,16)
                 }
                 if live.connected {
-                    Button {
-                        if live.paused { live.resumeFromButton(model) } else { live.pause() }
-                    } label: {
-                        Label(live.needsUnmute ? "Unmute and resume" : live.paused ? "Resume" : "Pause",systemImage:live.paused ? "play.fill" : "pause.fill")
-                            .font(.subheadline.weight(.semibold)).padding(.horizontal,20).frame(minHeight:46)
-                            .background(.white.opacity(0.85),in:Capsule())
-                    }.buttonStyle(.plain).padding(.top,22)
+                    HStack(spacing:12) {
+                        Button {
+                            if live.paused { live.resumeFromButton(model) } else { live.pause() }
+                        } label: {
+                            Label(live.needsUnmute ? "Unmute and resume" : live.paused ? "Resume" : "Pause",systemImage:live.paused ? "play.fill" : "pause.fill")
+                                .font(.subheadline.weight(.semibold)).padding(.horizontal,18).frame(minHeight:44)
+                                .background(.white.opacity(0.85),in:Capsule())
+                        }.buttonStyle(.plain)
+                        Button {
+                            live.setMicMuted(!live.micMuted)
+                        } label: {
+                            Label(live.micMuted ? "Mic muted" : "Mute mic",systemImage:live.micMuted ? "mic.slash.fill" : "mic.fill")
+                                .font(.subheadline.weight(.semibold)).padding(.horizontal,16).frame(minHeight:44)
+                                .background((live.micMuted ? Color.orange.opacity(0.18) : Color.white.opacity(0.85)),in:Capsule())
+                        }.buttonStyle(.plain)
+                    }.padding(.top,18)
+                    HStack(spacing:8) {
+                        TextField("Send text prompt…",text:$typedPrompt)
+                            .textFieldStyle(.plain)
+                            .submitLabel(.send)
+                            .onSubmit { submitTypedPrompt() }
+                        Button {
+                            submitTypedPrompt()
+                        } label: {
+                            Image(systemName:sendingPrompt ? "hourglass" : "arrow.up.circle.fill")
+                                .font(.title2)
+                        }
+                        .disabled(sendingPrompt || typedPrompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(.horizontal,14).padding(.vertical,10)
+                    .background(.white.opacity(0.9),in:RoundedRectangle(cornerRadius:16))
+                    .frame(maxWidth:380)
+                    .padding(.top,12)
                 }
                 if !live.active && !account.busy && reconnect == nil {
                     if !problem.isEmpty { Text(problem).foregroundStyle(.red).padding(.top,16) }
@@ -282,7 +311,7 @@ struct GlideHome: View {
             }.presentationDetents([.medium,.large])
         }
         .sheet(isPresented:$settings) {
-            SkydiveSettings(model:model,account:account,diagnostics:live.diagnostics)
+            SkydiveSettings(model:model,account:account,diagnostics:live.diagnostics,mcp:mcp)
                 .onDisappear { if !account.signedIn { problem = "" } }
         }
         .sheet(isPresented:$setup) {
@@ -323,6 +352,9 @@ struct GlideHome: View {
         } message: {
             Text("When you tap Start or run the Start Skydive shortcut, your screen and microphone, including visible notifications, will stream to OpenAI. Sharing continues when you return here until you tap Pause or Stop.")
         }
+        .task {
+            mcp.attach(model:model,account:account,live:live)
+        }
         .onChange(of:SkydiveLaunch.shared.pending,initial:true) { _,_ in handleShortcut() }
         .onChange(of:phase) { _, phase in
             if phase == .background { reconnect?.cancel(); live.background(true) }
@@ -331,12 +363,28 @@ struct GlideHome: View {
             if phase == .active { handleShortcut() }
         }
     }
+
+    private func submitTypedPrompt() {
+        let text = typedPrompt.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !text.isEmpty, !sendingPrompt, live.connected else { return }
+        sendingPrompt = true
+        typedPrompt = ""
+        Task {
+            defer { sendingPrompt = false }
+            do {
+                _ = try await live.sendTextPrompt(text)
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+    }
 }
 
 private struct SkydiveSettings: View {
     let model: ProbeModel
     let account: GlideAccount
     let diagnostics: GlideDiagnostics
+    let mcp: SkydiveMCPServer
     @Environment(\.dismiss) private var dismiss
     @AppStorage("skydive.shareConsent.v2") private var consent = true
     @AppStorage("launch.disabled") private var launchDisabled = false
@@ -373,6 +421,14 @@ private struct SkydiveSettings: View {
                     }
                     NavigationLink { SkydiveKeyboardSetup() } label: {
                         Label("Skydive Keyboard",systemImage:"keyboard")
+                    }
+                    NavigationLink { SkydiveMCPSettings(mcp:mcp) } label: {
+                        HStack {
+                            Label("MCP Server",systemImage:"network.badge.shield.half.filled")
+                            Spacer()
+                            Text(mcp.running ? "Running" : (mcp.enabled ? "Error" : "Off"))
+                                .font(.caption).foregroundStyle(mcp.running ? .green : .secondary)
+                        }
                     }
                     NavigationLink {
                         Form {
@@ -712,6 +768,99 @@ private struct SkydiveKeyboardSetup: View {
                 connected = SkydiveKeyboardBridge.shared.isConnected
                 try? await Task.sleep(for: .milliseconds(250))
             }
+        }
+    }
+}
+
+private struct SkydiveMCPSettings: View {
+    @Bindable var mcp: SkydiveMCPServer
+    @State private var copiedNotice = ""
+    @State private var portText = ""
+    @State private var confirmRotate = false
+
+    var body: some View {
+        Form {
+            Section {
+                Text("Safety notice: Any MCP client with the Bearer token on the reachable network can send prompts to control this iPhone, read replies, and capture screen frames. Keep Loopback Only (USB) enabled unless you trust your Wi-Fi / Tailscale network.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Section("Server") {
+                Toggle("Enable MCP Server",isOn:$mcp.enabled)
+                Toggle("Allow LAN / Wi-Fi connections",isOn:$mcp.allowLAN)
+                HStack {
+                    Text("Port")
+                    Spacer()
+                    TextField("47892",text:$portText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width:90)
+                        .onSubmit { applyPort() }
+                    Button("Apply") { applyPort() }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+                HStack {
+                    Image(systemName:mcp.running ? "checkmark.circle.fill" : "circle.dashed")
+                        .foregroundStyle(mcp.running ? .green : .secondary)
+                    Text(mcp.running ? "Listening on \(mcp.endpointURL)" : (mcp.enabled ? "Not listening" : "Disabled"))
+                        .font(.subheadline)
+                }
+                if !mcp.lastError.isEmpty {
+                    Text(mcp.lastError).font(.caption).foregroundStyle(.red)
+                }
+                LabeledContent("Requests handled",value:"\(mcp.requestCount)")
+                if !mcp.activePromptSummary.isEmpty {
+                    LabeledContent("Active prompt",value:mcp.activePromptSummary)
+                }
+            }
+            Section("Authentication (Keychain Bearer Token)") {
+                LabeledContent("Token",value:mcp.maskedToken).font(.footnote.monospaced())
+                Button {
+                    UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier:mcp.token]],
+                        options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(120)])
+                    copiedNotice = "Copied Bearer token (expires from clipboard in 2 min)."
+                } label: {
+                    Label("Copy Bearer token",systemImage:"key")
+                }
+                Button {
+                    UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier:mcp.clientConfigJSON()]],
+                        options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(120)])
+                    copiedNotice = "Copied Streamable HTTP MCP config JSON."
+                } label: {
+                    Label("Copy MCP client config JSON",systemImage:"doc.on.doc")
+                }
+                Button("Rotate Bearer token",role:.destructive) { confirmRotate = true }
+                if !copiedNotice.isEmpty {
+                    Text(copiedNotice).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section("Available MCP Tools") {
+                Text("skydive_send_prompt · Send Chinese/English prompt & wait for replies")
+                Text("skydive_status · Inspect live session, phone & keyboard state")
+                Text("skydive_start_session / skydive_stop_session · Manage WebRTC session")
+                Text("skydive_pause / skydive_resume · Pause or resume streaming")
+                Text("skydive_get_replies · Read ReplyInbox history")
+                Text("skydive_screenshot · Capture current portrait JPEG")
+            }
+            .font(.caption)
+        }
+        .navigationTitle("MCP Server")
+        .onAppear { portText = "\(mcp.port)" }
+        .confirmationDialog("Rotate MCP Bearer token?",isPresented:$confirmRotate,titleVisibility:.visible) {
+            Button("Rotate token",role:.destructive) {
+                mcp.rotateToken()
+                copiedNotice = "Token rotated. Update your MCP clients."
+            }
+        } message: {
+            Text("Existing MCP clients using the previous token will receive HTTP 401 immediately.")
+        }
+    }
+
+    private func applyPort() {
+        if let parsed = UInt16(portText.trimmingCharacters(in:.whitespaces)), parsed >= 1024 {
+            mcp.port = parsed
+            copiedNotice = "Port updated to \(parsed)."
+        } else {
+            portText = "\(mcp.port)"
         }
     }
 }

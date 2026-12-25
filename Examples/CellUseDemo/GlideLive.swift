@@ -58,14 +58,44 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private static let ssl: Void = { RTCInitializeSSL() }()
     @ObservationIgnored private var capture: SkydiveAudio?
     @ObservationIgnored private var callFactory: RTCPeerConnectionFactory?
+    struct CapturedNote: Sendable {
+        let sequence: Int
+        let kind: String
+        let text: String
+        let at: Double
+    }
+
     private(set) var active = false
     private(set) var connected = false
+    private(set) var sessionReady = false
+    private(set) var micMuted = false
     private(set) var message = ""
     private(set) var note: SessionNote?
+    private(set) var lastActivityAt: Double = 0
+    private(set) var noteLog: [CapturedNote] = []
+    private var nextNoteSequence = 0
+    private var pendingInitialPrompt: String?
+    private var sessionReadyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var pendingInputAcks: [String: CheckedContinuation<Void, Error>] = [:]
     private var lastHelp: (text:String, time:Double)?
     private var lastServerReplyAt = -Double.infinity
     private var noteExpiry: Task<Void,Never>?
     private var acceptingNotesSince = Double.infinity
+
+    private func recordCapturedNote(_ note: SessionNote, at: Double) {
+        nextNoteSequence += 1
+        lastActivityAt = max(lastActivityAt, at)
+        noteLog.append(CapturedNote(sequence: nextNoteSequence, kind: note.kind.rawValue, text: note.text, at: at))
+        if noteLog.count > 60 {
+            noteLog.removeFirst(noteLog.count - 60)
+        }
+    }
+
+    var currentNoteSequence: Int { nextNoteSequence }
+
+    func notes(after sequence: Int) -> [CapturedNote] {
+        noteLog.filter { $0.sequence > sequence }
+    }
 
     private func display(_ next: SessionNote?, arrival: Double? = nil) {
         guard streaming else { return }
@@ -89,6 +119,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         }
         var islandRequested: Bool?
         if let next {
+            recordCapturedNote(next, at: arrival ?? start)
             let hidePreview = UserDefaults.standard.bool(forKey:"replies.private")
             let preview = next.islandPreview(hidden:hidePreview)
             if next.needsAlert {
@@ -227,8 +258,18 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         resume(model)
     }
 
-    func resume(_ model: ProbeModel) {
-        guard connected, !leftApp, !armed, !model.backgrounded,
+    func setMicMuted(_ muted: Bool) {
+        guard micMuted != muted else { return }
+        micMuted = muted
+        if streaming {
+            microphone?.isEnabled = !muted
+            monitorAudio()
+        }
+    }
+
+    func resume(_ model: ProbeModel, allowBackground: Bool = false) {
+        guard connected, !armed,
+              (allowBackground || (!leftApp && !model.backgrounded)),
               let device, model.session?.id == device.id else { return }
         transition = UUID()
         needsUnmute = false
@@ -239,18 +280,22 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         do {
             if AVAudioSession.sharedInstance().category == .record { try PhoneMic.activate() }
             else { try Self.activateAudio() }
-        } catch { audioFailed(); return }
-        microphone?.isEnabled = true
-        guard capture?.startCapture() == true else {
+        } catch {
+            if !micMuted { audioFailed(); return }
+        }
+        microphone?.isEnabled = !micMuted
+        if capture?.startCapture() != true {
             recordInput()
-            audioFailed()
-            return
+            if !micMuted {
+                audioFailed()
+                return
+            }
         }
         diagnostics.sharing(true)
         acceptingNotesSince = ProcessInfo.processInfo.systemUptime
         issue = nil
         activity.ensureActive()
-        activity.update(.ready)
+        activity.update(micMuted ? .sharing : .ready)
         if let capture { activity.follow(capture) }
         monitorAudio()
     }
@@ -267,10 +312,13 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     private func monitorAudio() {
         audioMonitor?.cancel()
-        audioReady = false
+        audioReady = micMuted
         quietInput = false
-        message = "Starting the microphone…"
+        message = micMuted ? "Ready for text / MCP prompts." : "Starting the microphone…"
         guard let pc = peer else { return }
+        if micMuted {
+            activity.update(.sharing)
+        }
         audioMonitor = Task {
             var health = AudioHealth(now:ProcessInfo.processInfo.systemUptime)
             while !Task.isCancelled && streaming {
@@ -287,6 +335,17 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 }
                 guard !Task.isCancelled, streaming, peer === pc else { return }
                 recordInput()
+                diagnostics.media(audio:counters.audioPackets,video:counters.videoPackets,
+                                  seconds:counters.sampledSeconds,energy:counters.energy)
+                if micMuted {
+                    // Text / MCP mode intentionally mutes the microphone so ambient room noise
+                    // cannot trigger voice commands; keep monitoring only video stall.
+                    if counters.sampledSeconds >= 12 && counters.videoPackets == 0 {
+                        stop("Your screen wasn’t sending. Start a new session to retry.", .connectionFailed)
+                        return
+                    }
+                    continue
+                }
                 if AVAudioApplication.shared.isInputMuted {
                     pause()
                     issue = .muted
@@ -294,8 +353,6 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     message = "Skydive’s microphone is muted."
                     return
                 }
-                diagnostics.media(audio:counters.audioPackets,video:counters.videoPackets,
-                                  seconds:counters.sampledSeconds,energy:counters.energy)
                 var measured = counters
                 measured.rawSignal = capture?.hasSignal
                 measured.deliveredFrames = capture?.deliveredFrames
@@ -412,8 +469,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         diagnostics.finish(end)
         if let usageAccount { diagnostics.measureEnd(usageAccount) }
         needsUnmute = false
-        active = false; connected = false; generation = UUID()
-        armed = false; paused = false
+        active = false; connected = false; sessionReady = false; generation = UUID()
+        armed = false; paused = false; pendingInitialPrompt = nil
+        resolveSessionReadyWaiters(false)
+        failAllInputAcks(GlideError(reason.isEmpty ? "Session ended." : reason))
         audioMonitor?.cancel(); audioMonitor = nil; audioReady = false
         microphone?.isEnabled = false; microphone = nil
         transition = UUID()
@@ -441,18 +500,28 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         message = end == .stopped || end == .hangup ? "" : reason
     }
 
-    func start(_ model: ProbeModel, _ account: GlideAccount, meter: Task<AccountUsage?,Never>, tappedAt: Double) {
+    func start(
+        _ model: ProbeModel,
+        _ account: GlideAccount,
+        meter: Task<AccountUsage?,Never>,
+        tappedAt: Double,
+        muteMic: Bool = false,
+        initialPrompt: String? = nil
+    ) {
         guard !active, model.canArmControlDemo, let session = model.session,
               let frame = model.latestFrame, frame.image.height > frame.image.width else {
             message = "Connect your iPhone in portrait first."; return
         }
-        active = true; message = "Connecting…"; device = session
+        active = true; sessionReady = false; micMuted = muteMic; pendingInitialPrompt = initialPrompt
+        message = "Connecting…"; device = session
         SkydiveKeyboardBridge.shared.start()
         SkydiveKeyboardBridge.shared.setSessionActive(true)
         frameModel = model
         origin = ProcessInfo.processInfo.systemUptime
+        lastActivityAt = origin
+        noteLog.removeAll()
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast
-        leftApp = false; checking = false; inputs = 0; receipts.removeAll()
+        leftApp = model.backgrounded; checking = false; inputs = 0; receipts.removeAll()
         originalSize = CGSize(width:frame.image.width,height:frame.image.height)
         cursor = GlideCursor(width:720,height:2*Int((360*originalSize.height/originalSize.width).rounded()))
         let id = generation
@@ -468,7 +537,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             Task { @MainActor in
                 guard let self, self.generation == id else { return }
                 self.diagnostics.interruption()
-                if self.streaming {
+                if self.streaming && !self.micMuted {
                     self.pause()
                     self.issue = .interrupted
                     self.message = ControlIssue.interrupted.hint
@@ -477,10 +546,107 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         }
         run = Task {
             do {
-                guard await AVAudioApplication.requestRecordPermission() else { throw GlideError("Allow microphone access in Settings.") }
+                let granted = await AVAudioApplication.requestRecordPermission()
+                if !granted && !muteMic {
+                    throw GlideError("Allow microphone access in Settings.")
+                }
                 try Task.checkCancellation()
-                try await connect(model,account)
+                try await connect(model,account,initialPrompt:initialPrompt)
             } catch { if generation == id { stop(error.localizedDescription, failure) } }
+        }
+    }
+
+    func waitUntilSessionReady(timeout: Duration = .seconds(15)) async -> Bool {
+        if sessionReady && connected { return true }
+        guard active else { return false }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if self.sessionReady && self.connected {
+                    continuation.resume(returning: true)
+                    return
+                }
+                if !self.active {
+                    continuation.resume(returning: false)
+                    return
+                }
+                self.sessionReadyWaiters[waiterID] = continuation
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    guard let self, let pending = self.sessionReadyWaiters.removeValue(forKey: waiterID) else { return }
+                    pending.resume(returning: self.sessionReady && self.connected)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let pending = self.sessionReadyWaiters.removeValue(forKey: waiterID) else { return }
+                pending.resume(returning: false)
+            }
+        }
+    }
+
+    /// Sends a typed prompt over the open WebRTC DataChannel (`input.text.append`)
+    /// and waits for OpenAI's `input.accepted` acknowledgment.
+    func sendTextPrompt(_ text: String, ackTimeout: Duration = .seconds(8)) async throws -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw GlideError("Prompt cannot be empty.") }
+        guard active, connected else { throw GlideError("Skydive session is not connected.") }
+        if !sessionReady {
+            _ = await waitUntilSessionReady(timeout: .seconds(10))
+        }
+        guard active, connected, let ch = channel, ch.readyState == .open else {
+            throw GlideError("Skydive command channel is closed.")
+        }
+        let eventID = "evt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+        let submissionID = UUID().uuidString.lowercased()
+        let payload: [String: Any] = [
+            "event_id": eventID,
+            "type": "input.text.append",
+            "text": trimmed,
+            "source": "typed",
+            "submission_id": submissionID,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        lastActivityAt = ProcessInfo.processInfo.systemUptime
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                self.pendingInputAcks[eventID] = continuation
+                let sent = ch.sendData(RTCDataBuffer(data: data, isBinary: false))
+                if !sent {
+                    if let pending = self.pendingInputAcks.removeValue(forKey: eventID) {
+                        pending.resume(throwing: GlideError("Could not send text prompt on command channel."))
+                    }
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: ackTimeout)
+                    guard let self, let pending = self.pendingInputAcks.removeValue(forKey: eventID) else { return }
+                    pending.resume(throwing: GlideError("Timed out waiting for input.accepted from Skydive."))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let pending = self.pendingInputAcks.removeValue(forKey: eventID) else { return }
+                pending.resume(throwing: CancellationError())
+            }
+        }
+        lastActivityAt = ProcessInfo.processInfo.systemUptime
+        return eventID
+    }
+
+    private func resolveSessionReadyWaiters(_ ready: Bool) {
+        let all = sessionReadyWaiters
+        sessionReadyWaiters.removeAll()
+        for continuation in all.values {
+            continuation.resume(returning: ready)
+        }
+    }
+
+    private func failAllInputAcks(_ error: Error) {
+        let all = pendingInputAcks
+        pendingInputAcks.removeAll()
+        for continuation in all.values {
+            continuation.resume(throwing: error)
         }
     }
 
@@ -493,8 +659,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         try audio.setActive(true)
     }
 
-    private func connect(_ model: ProbeModel, _ account: GlideAccount) async throws {
-        try Self.activateAudio()
+    private func connect(_ model: ProbeModel, _ account: GlideAccount, initialPrompt: String? = nil) async throws {
+        do { try Self.activateAudio() } catch { if !micMuted { throw error } }
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
         _ = Self.ssl
@@ -528,7 +694,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         try await pc.setLocalDescription(offer)
         for _ in 0..<150 where pc.iceGatheringState != .complete { try await Task.sleep(for:.milliseconds(20)) }
         try Task.checkCancellation()
-        let answer = try await account.answer(pc.localDescription?.sdp ?? offer.sdp,width:cursor.width,height:cursor.height,pairedLaunchAvailable:skydive_launch_available())
+        let answer = try await account.answer(pc.localDescription?.sdp ?? offer.sdp,width:cursor.width,height:cursor.height,pairedLaunchAvailable:skydive_launch_available(),initialPrompt:initialPrompt)
         try Task.checkCancellation()
         try await pc.setRemoteDescription(RTCSessionDescription(type:.answer,sdp:answer))
         for _ in 0..<750 where data.readyState != .open { try await Task.sleep(for:.milliseconds(20)) }
@@ -541,7 +707,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         activity.start()
         diagnostics.connected()
         connected = true
-        resume(model)
+        resume(model, allowBackground: micMuted)
         try Task.checkCancellation()
         let renderer = SkydiveRenderer(width:cursor.width,height:cursor.height)
         let (signals,signal) = AsyncStream<Void>.makeStream(bufferingPolicy:.bufferingNewest(1))
@@ -742,6 +908,18 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             return
         }
         switch event["type"] as? String {
+        case "session.created":
+            sessionReady = true
+            lastActivityAt = arrival
+            resolveSessionReadyWaiters(true)
+            return
+        case "input.accepted":
+            lastActivityAt = arrival
+            if let clientEventID = event["client_event_id"] as? String,
+               let pending = pendingInputAcks.removeValue(forKey: clientEventID) {
+                pending.resume(returning: ())
+            }
+            return
         case "computer.safety.started":
             // Client safety gating disabled in this build.
             return
@@ -753,15 +931,18 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         case "error":
             diagnostics.serviceError(event,arrival:arrival)
             let code = (event["code"] as? String) ?? ((event["error"] as? [String:Any])?["code"] as? String) ?? ""
-            if !connected || code == "invalid_session" || channel?.readyState != .open {
+            let msg = (event["message"] as? String) ?? ((event["error"] as? [String:Any])?["message"] as? String) ?? "The service returned an error."
+            if !connected || !sessionReady || code == "invalid_session" || channel?.readyState != .open {
                 failure = .serviceError
-                throw GlideError("The service returned an error. Check the last action before starting again.")
+                throw GlideError("\(msg) Check the last action before starting again.")
             }
             return
         case "session.closed":
             failure = .serviceEnded
             throw GlideError("Skydive ended the session.")
-        case "computer.commands": diagnostics.batch()
+        case "computer.commands":
+            lastActivityAt = arrival
+            diagnostics.batch()
         default: return
         }
         var results = [[String:Any]]()
@@ -1008,6 +1189,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 diagnostics.record(actionKind,outcome,since:began,arrival:arrival,scroll:scrollStep,
                                    link:linkPath,pickupMs:pickupMs,serviceMs:serviceMs)
                 if inputs > before && streaming {
+                    lastActivityAt = ProcessInfo.processInfo.systemUptime
                     activity.performedAction()
                     lastHelp = nil
                     if note?.kind == .help || note?.kind == .done { display(nil) }

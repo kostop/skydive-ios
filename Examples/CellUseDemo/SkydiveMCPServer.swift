@@ -1,0 +1,686 @@
+import CellUse
+import CellUseRuntime
+import CoreGraphics
+import Darwin
+import DeviceHubMedia
+import Foundation
+import ImageIO
+import Network
+import Observation
+import Security
+import UniformTypeIdentifiers
+
+/// Queue-isolated TCP/HTTP transport for the embedded Streamable HTTP MCP server.
+/// Keeps all `NWListener` / `NWConnection` state on a dedicated serial queue so
+/// Swift 6 strict concurrency has zero shared mutable state races.
+private final class MCPHTTPTransport: @unchecked Sendable {
+    private struct ConnState {
+        let connection: NWConnection
+        var buffer = Data()
+        var handled = false
+    }
+
+    private let queue = DispatchQueue(label: "skydive.mcp.http.transport")
+    private let handler: @Sendable (MCPHTTPRequest) async -> MCPHTTPResponse
+    private let onState: @Sendable (Bool, String) -> Void
+
+    private var listener: NWListener?
+    private var listenerID = UUID()
+    private var connections: [UUID: ConnState] = [:]
+
+    init(
+        handler: @escaping @Sendable (MCPHTTPRequest) async -> MCPHTTPResponse,
+        onState: @escaping @Sendable (Bool, String) -> Void
+    ) {
+        self.handler = handler
+        self.onState = onState
+    }
+
+    func start(port: UInt16, allowLAN: Bool) {
+        queue.async { [weak self] in
+            self?.startLocked(port: port, allowLAN: allowLAN)
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopLocked()
+        }
+    }
+
+    private func startLocked(port: UInt16, allowLAN: Bool) {
+        stopLocked()
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            onState(false, "Invalid MCP port \(port).")
+            return
+        }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        if !allowLAN {
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
+        }
+        do {
+            let newListener = allowLAN
+                ? try NWListener(using: params, on: nwPort)
+                : try NWListener(using: params)
+            let lid = UUID()
+            self.listener = newListener
+            self.listenerID = lid
+
+            newListener.stateUpdateHandler = { [weak self] state in
+                guard let self, self.listenerID == lid else { return }
+                switch state {
+                case .ready:
+                    self.onState(true, "")
+                case let .failed(error):
+                    self.listener?.cancel()
+                    self.listener = nil
+                    self.onState(false, error.localizedDescription)
+                case .cancelled:
+                    self.listener = nil
+                    self.onState(false, "")
+                default:
+                    break
+                }
+            }
+            newListener.newConnectionHandler = { [weak self] conn in
+                self?.acceptLocked(conn)
+            }
+            newListener.start(queue: queue)
+        } catch {
+            onState(false, error.localizedDescription)
+        }
+    }
+
+    private func stopLocked() {
+        listener?.cancel()
+        listener = nil
+        for state in connections.values {
+            state.connection.cancel()
+        }
+        connections.removeAll()
+        onState(false, "")
+    }
+
+    private func acceptLocked(_ conn: NWConnection) {
+        let key = UUID()
+        connections[key] = ConnState(connection: conn)
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.readLoopLocked(key)
+            case .failed, .cancelled:
+                self.connections.removeValue(forKey: key)
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func readLoopLocked(_ key: UUID) {
+        guard let conn = connections[key]?.connection else { return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self, var state = self.connections[key], !state.handled else { return }
+            if let data, !data.isEmpty {
+                state.buffer.append(data)
+                self.connections[key] = state
+            }
+            switch MCPHTTPParser.parse(state.buffer) {
+            case .incomplete:
+                if isComplete || error != nil {
+                    self.sendAndCloseLocked(key, response: MCPHTTPResponse.json(["error": "bad_request"], status: 400, reason: "Bad Request"))
+                } else {
+                    self.readLoopLocked(key)
+                }
+            case let .error(status, reason):
+                state.handled = true
+                self.connections[key] = state
+                self.sendAndCloseLocked(key, response: MCPHTTPResponse.json(["error": reason], status: status, reason: reason))
+            case let .request(request):
+                state.handled = true
+                self.connections[key] = state
+                let requestHandler = self.handler
+                Task { [weak self] in
+                    let response = await requestHandler(request)
+                    self?.queue.async {
+                        self?.sendAndCloseLocked(key, response: response)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sendAndCloseLocked(_ key: UUID, response: MCPHTTPResponse) {
+        guard let state = connections.removeValue(forKey: key) else { return }
+        let bytes = response.serialize()
+        state.connection.send(content: bytes, completion: .contentProcessed { _ in
+            state.connection.cancel()
+        })
+    }
+}
+
+/// Keychain storage for the per-device 256-bit MCP Bearer token.
+private enum MCPTokenStore {
+    private static let service = "com.skydive.mcp.token"
+    private static let account = "bearer"
+
+    static func loadOrCreate() -> String {
+        if let existing = read(), !existing.isEmpty {
+            return existing
+        }
+        let fresh = generate()
+        save(fresh)
+        return fresh
+    }
+
+    static func rotate() -> String {
+        let fresh = generate()
+        save(fresh)
+        return fresh
+    }
+
+    private static func read() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let token = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return token
+    }
+
+    private static func save(_ token: String) {
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: Data(token.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        SecItemAdd(addQuery as CFDictionary, nil)
+    }
+
+    private static func generate() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+/// Embedded Streamable HTTP MCP Server exposing Skydive prompt execution,
+/// session management, reply inbox, and screenshots to external MCP clients.
+@MainActor @Observable
+final class SkydiveMCPServer {
+    private static let enabledKey = "skydive.mcp.enabled"
+    private static let allowLANKey = "skydive.mcp.allowLAN"
+    private static let portKey = "skydive.mcp.port"
+
+    var enabled: Bool {
+        didSet {
+            UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
+            applySettings()
+        }
+    }
+
+    var allowLAN: Bool {
+        didSet {
+            UserDefaults.standard.set(allowLAN, forKey: Self.allowLANKey)
+            if enabled { applySettings() }
+        }
+    }
+
+    var port: UInt16 {
+        didSet {
+            UserDefaults.standard.set(Int(port), forKey: Self.portKey)
+            if enabled { applySettings() }
+        }
+    }
+
+    private(set) var running = false
+    private(set) var lastError = ""
+    private(set) var requestCount = 0
+    private(set) var token: String
+    private(set) var activePromptSummary = ""
+
+    @ObservationIgnored private let sessionID = UUID().uuidString.lowercased()
+    @ObservationIgnored private var transport: MCPHTTPTransport?
+    @ObservationIgnored private weak var model: ProbeModel?
+    @ObservationIgnored private weak var account: GlideAccount?
+    @ObservationIgnored private weak var live: GlideLive?
+    @ObservationIgnored private var promptInFlight = false
+
+    init() {
+        self.enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        self.allowLAN = UserDefaults.standard.bool(forKey: Self.allowLANKey)
+        let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
+        self.port = (1024...65535).contains(savedPort) ? UInt16(savedPort) : MCPProtocol.defaultPort
+        self.token = MCPTokenStore.loadOrCreate()
+    }
+
+    func attach(model: ProbeModel, account: GlideAccount, live: GlideLive) {
+        self.model = model
+        self.account = account
+        self.live = live
+        applySettings()
+    }
+
+    func rotateToken() {
+        token = MCPTokenStore.rotate()
+    }
+
+    func applySettings() {
+        guard enabled else {
+            transport?.stop()
+            transport = nil
+            running = false
+            lastError = ""
+            return
+        }
+        if transport == nil {
+            transport = MCPHTTPTransport(
+                handler: { [weak self] request in
+                    guard let self else {
+                        return MCPHTTPResponse.json(["error": "server_unavailable"], status: 503, reason: "Service Unavailable")
+                    }
+                    return await self.handleHTTP(request)
+                },
+                onState: { [weak self] isRunning, err in
+                    Task { @MainActor [weak self] in
+                        self?.running = isRunning
+                        self?.lastError = err
+                    }
+                }
+            )
+        }
+        transport?.start(port: port, allowLAN: allowLAN)
+    }
+
+    var endpointURL: String {
+        if allowLAN, let ip = Self.localIPv4Address() {
+            return "http://\(ip):\(port)/mcp"
+        }
+        return "http://127.0.0.1:\(port)/mcp"
+    }
+
+    var maskedToken: String {
+        guard token.count > 10 else { return "••••••••" }
+        return "\(token.prefix(6))••••••••\(token.suffix(4))"
+    }
+
+    func clientConfigJSON() -> String {
+        let config: [String: Any] = [
+            "mcpServers": [
+                "skydive": [
+                    "url": endpointURL,
+                    "headers": [
+                        "Authorization": "Bearer \(token)",
+                    ],
+                ],
+            ],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
+    }
+
+    static func localIPv4Address() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var fallback: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+            guard let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            let name = String(cString: current.pointee.ifa_name)
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let rc = getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            guard rc == 0 else { continue }
+            let ip = String(cString: host)
+            if ip.hasPrefix("169.254.") || ip.hasPrefix("10.7.") { continue }
+            if name == "en0" { return ip }
+            if fallback == nil { fallback = ip }
+        }
+        return fallback
+    }
+
+    // MARK: - HTTP -> MCP Routing
+
+    private func handleHTTP(_ request: MCPHTTPRequest) async -> MCPHTTPResponse {
+        requestCount += 1
+        let expected = token
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.30.0"
+        return await MCPRouter.handleHTTP(
+            request,
+            expectedToken: expected,
+            sessionID: sessionID,
+            serverVersion: version,
+            callTool: { [weak self] name, args in
+                guard let self else {
+                    return .text("Skydive MCP server is shutting down.", isError: true)
+                }
+                return await self.dispatchTool(name: name, args: args)
+            }
+        )
+    }
+
+    private func dispatchTool(name: String, args: MCPArguments) async -> MCPToolResult {
+        switch name {
+        case "skydive_status":
+            return buildStatusResult()
+        case "skydive_start_session":
+            return await handleStartSession(args: args)
+        case "skydive_stop_session":
+            return handleStopSession()
+        case "skydive_pause":
+            return handlePause()
+        case "skydive_resume":
+            return handleResume(args: args)
+        case "skydive_get_replies":
+            return handleGetReplies(args: args)
+        case "skydive_screenshot":
+            return handleScreenshot(args: args)
+        case "skydive_send_prompt":
+            return await handleSendPrompt(args: args)
+        default:
+            return .text("Unknown tool: \(name)", isError: true)
+        }
+    }
+
+    // MARK: - Tool Implementations
+
+    private func buildStatusResult() -> MCPToolResult {
+        guard let model, let account, let live else {
+            return .text("Skydive controllers not attached yet.", isError: true)
+        }
+        let payload: [String: Any] = [
+            "signedIn": account.signedIn,
+            "phoneReady": model.phoneReady,
+            "inputReady": model.inputReady,
+            "backgrounded": model.backgrounded,
+            "sessionActive": live.active,
+            "sessionConnected": live.connected,
+            "sessionReady": live.sessionReady,
+            "streaming": live.streaming,
+            "paused": live.paused,
+            "micMuted": live.micMuted,
+            "inputs": live.inputs,
+            "failedInputs": live.failedInputs,
+            "keyboardBridgeConnected": SkydiveKeyboardBridge.shared.isConnected,
+            "mcpEndpoint": endpointURL,
+            "mcpAllowLAN": allowLAN,
+            "message": live.message,
+            "latestNote": live.note?.text ?? "",
+            "latestNoteKind": live.note?.kind.rawValue ?? "",
+            "promptInFlight": promptInFlight,
+        ]
+        return jsonToolResult(payload)
+    }
+
+    private func handleStartSession(args: MCPArguments) async -> MCPToolResult {
+        let muteMic = args.bool("mute_mic") ?? true
+        let initialPrompt = args.string("initial_prompt")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await ensureLiveSession(muteMic: muteMic, initialPrompt: initialPrompt?.isEmpty == true ? nil : initialPrompt)
+            return buildStatusResult()
+        } catch {
+            return .text("Failed to start Skydive session: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func handleStopSession() -> MCPToolResult {
+        guard let live else { return .text("Skydive not ready.", isError: true) }
+        live.stop("Stopped via MCP.", .stopped)
+        return .text("Skydive session stopped.")
+    }
+
+    private func handlePause() -> MCPToolResult {
+        guard let live else { return .text("Skydive not ready.", isError: true) }
+        guard live.streaming else { return .text("Skydive is not currently streaming.") }
+        live.pause()
+        return .text("Skydive session paused.")
+    }
+
+    private func handleResume(args: MCPArguments) -> MCPToolResult {
+        guard let model, let live else { return .text("Skydive not ready.", isError: true) }
+        guard live.connected else { return .text("No active Skydive session to resume.", isError: true) }
+        if let mute = args.bool("mute_mic") {
+            live.setMicMuted(mute)
+        }
+        if live.paused {
+            live.resume(model, allowBackground: true)
+        }
+        return buildStatusResult()
+    }
+
+    private func handleGetReplies(args: MCPArguments) -> MCPToolResult {
+        let limit = max(1, min(args.int("limit") ?? 10, 30))
+        let formatter = ISO8601DateFormatter()
+        let items: [[String: Any]] = ReplyInbox.shared.items.prefix(limit).map { item in
+            [
+                "id": item.id.uuidString,
+                "date": formatter.string(from: item.date),
+                "kind": item.note.kind.rawValue,
+                "text": item.note.text,
+            ]
+        }
+        return jsonToolResult(["count": items.count, "replies": items])
+    }
+
+    private func handleScreenshot(args: MCPArguments) -> MCPToolResult {
+        guard let model else { return .text("Skydive not ready.", isError: true) }
+        let maxWidth = max(360, min(args.int("max_width") ?? 720, 1260))
+        let quality = max(0.3, min(args.double("quality") ?? 0.75, 0.95))
+        guard let frame = model.latestFrame else {
+            return .text("No live screen frame available. Call skydive_start_session first (or start a session in Skydive).", isError: true)
+        }
+        guard let encoded = encodeJPEG(frame.image, maxWidth: maxWidth, quality: quality) else {
+            return .text("Failed to encode screenshot JPEG.", isError: true)
+        }
+        let ageMs = Int(max(0, -frame.metadata.receivedAt.timeIntervalSinceNow) * 1000)
+        return MCPToolResult(content: [
+            .text("Screenshot \(encoded.width)x\(encoded.height) JPEG (frame age \(ageMs) ms)."),
+            .image(base64: encoded.base64, mimeType: "image/jpeg"),
+        ])
+    }
+
+    private func handleSendPrompt(args: MCPArguments) async -> MCPToolResult {
+        guard let prompt = args.string("prompt")?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty else {
+            return .text("Missing required non-empty 'prompt' argument.", isError: true)
+        }
+        guard !promptInFlight else {
+            return .text("Another MCP prompt is already running. Wait for it to finish or call skydive_status.", isError: true)
+        }
+        guard let model, let live else {
+            return .text("Skydive controllers not attached yet.", isError: true)
+        }
+
+        let waitSeconds = max(0, min(args.double("wait_seconds") ?? 25, 120))
+        let autoStart = args.bool("auto_start") ?? true
+        let muteMic = args.bool("mute_mic") ?? true
+        let includeScreenshot = args.bool("include_screenshot") ?? false
+
+        promptInFlight = true
+        activePromptSummary = String(prompt.prefix(60))
+        defer {
+            promptInFlight = false
+            activePromptSummary = ""
+        }
+
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let startNoteSeq = live.currentNoteSequence
+        let startInputs = live.inputs
+        var sentViaInitialOffer = false
+        var acceptedEventID = ""
+
+        do {
+            if !live.active {
+                guard autoStart else {
+                    return .text("No active Skydive session and auto_start is false. Call skydive_start_session first.", isError: true)
+                }
+                // Start session with the prompt included directly in session.input.
+                try await ensureLiveSession(muteMic: muteMic, initialPrompt: prompt)
+                sentViaInitialOffer = true
+            } else {
+                if live.paused {
+                    live.setMicMuted(muteMic)
+                    live.resume(model, allowBackground: true)
+                }
+                acceptedEventID = try await live.sendTextPrompt(prompt, ackTimeout: .seconds(8))
+            }
+        } catch {
+            return .text("Failed to submit prompt to Skydive: \(error.localizedDescription)", isError: true)
+        }
+
+        if waitSeconds > 0 {
+            let deadline = ProcessInfo.processInfo.systemUptime + waitSeconds
+            var firstReplyAt: Double?
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                if Task.isCancelled || !live.active { break }
+                let newNotes = live.notes(after: startNoteSeq)
+                let replyNotes = newNotes.filter { $0.kind == "reply" || $0.kind == "help" }
+                if !replyNotes.isEmpty && firstReplyAt == nil {
+                    firstReplyAt = ProcessInfo.processInfo.systemUptime
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                let idleFor = now - max(live.lastActivityAt, startUptime)
+                let actionsDone = live.inputs - startInputs
+                // Settle quickly once a substantive reply arrived and no more actions occur.
+                if let firstReplyAt, (now - firstReplyAt) >= 2.0, idleFor >= 2.0 {
+                    break
+                }
+                // If actions ran and the device has been quiet for 4.5s, return cleanly.
+                if actionsDone > 0 && idleFor >= 4.5 {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+
+        let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1000)
+        let actionsExecuted = max(0, live.inputs - startInputs)
+        let collected = live.notes(after: startNoteSeq)
+        let replies = collected.filter { $0.kind == "reply" || $0.kind == "help" }.map { "[\($0.kind)] \($0.text)" }
+        let progress = collected.filter { $0.kind == "progress" || $0.kind == "done" }.map { $0.text }
+
+        let summary: [String: Any] = [
+            "accepted": true,
+            "delivery": sentViaInitialOffer ? "session.input" : "input.text.append",
+            "event_id": acceptedEventID,
+            "elapsed_ms": elapsedMs,
+            "actions_executed": actionsExecuted,
+            "session_active": live.active,
+            "session_connected": live.connected,
+            "replies": replies,
+            "progress": Array(progress.suffix(5)),
+            "status_message": live.message,
+        ]
+        var content: [MCPContent] = [.text(encodeJSONString(summary))]
+        if includeScreenshot, let frame = model.latestFrame,
+           let encoded = encodeJPEG(frame.image, maxWidth: 720, quality: 0.72) {
+            content.append(.image(base64: encoded.base64, mimeType: "image/jpeg"))
+        }
+        return MCPToolResult(content: content, isError: false)
+    }
+
+    private func ensureLiveSession(muteMic: Bool, initialPrompt: String?) async throws {
+        guard let model, let account, let live else {
+            throw GlideError("Skydive is not ready.")
+        }
+        account.restoreIfNeeded()
+        guard account.signedIn else {
+            throw GlideError("Sign in to ChatGPT inside Skydive first.")
+        }
+        if !live.active {
+            let tap = ProcessInfo.processInfo.systemUptime
+            let meter = Task { await account.usage() }
+            do {
+                try await model.restorePhone()
+            } catch {
+                meter.cancel()
+                throw GlideError("Could not connect to iPhone control (ensure LocalDevVPN is connected and iPhone is unlocked).")
+            }
+            live.start(model, account, meter: meter, tappedAt: tap, muteMic: muteMic, initialPrompt: initialPrompt)
+        }
+        let ready = await live.waitUntilSessionReady(timeout: .seconds(18))
+        guard ready else {
+            let reason = live.message.isEmpty ? "Skydive did not finish connecting (session.created timeout)." : live.message
+            throw GlideError(reason)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func jsonToolResult(_ object: [String: Any]) -> MCPToolResult {
+        .text(encodeJSONString(object))
+    }
+
+    private func encodeJSONString(_ object: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
+    }
+
+    private func encodeJPEG(_ image: CGImage, maxWidth: Int, quality: Double) -> (base64: String, width: Int, height: Int)? {
+        let srcW = image.width
+        let srcH = image.height
+        guard srcW > 0, srcH > 0 else { return nil }
+        let targetImage: CGImage
+        let outW: Int
+        let outH: Int
+        if srcW > maxWidth {
+            let scale = Double(maxWidth) / Double(srcW)
+            outW = maxWidth
+            outH = max(1, Int((Double(srcH) * scale).rounded()))
+            guard let ctx = CGContext(
+                data: nil,
+                width: outW,
+                height: outH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+            guard let scaled = ctx.makeImage() else { return nil }
+            targetImage = scaled
+        } else {
+            outW = srcW
+            outH = srcH
+            targetImage = image
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, targetImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return ((data as Data).base64EncodedString(), outW, outH)
+    }
+}

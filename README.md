@@ -22,7 +22,7 @@
 >    - Screen frames and audio can expose **chats, SMS, photos, contacts, notifications, account details, verification codes (OTP), locations, and payment information**.
 >    - **HTTPS / WebRTC transport encryption does NOT hide this data** from OpenAI or any external model provider / cloud service you connect to.
 > 2. **Elevated Action Risks in This Modified Build（本改版移除了客户端安全拦截，风险显著提高）**
->    - Compared with upstream `JuanQuenga/skydive-ios`, this modified build **disables client-side `computer.safety.*` blocking**, **auto-approves `computer.confirm` prompts**, removes tap edge margins, removes 3-action caps and pre-start confirmation prompts, enables IME-free direct Unicode/Chinese/Emoji keyboard injection (`SkydiveKeyboard.appex`) and multiline/Return/Tab/hotkey input, and allows launching arbitrary iOS bundle IDs, URLs, and Shortcuts.
+>    - Compared with upstream `JuanQuenga/skydive-ios`, this modified build **disables client-side `computer.safety.*` blocking**, **auto-approves `computer.confirm` prompts**, removes tap edge margins, removes 3-action caps and pre-start confirmation prompts, enables IME-free direct Unicode/Chinese/Emoji keyboard injection (`SkydiveKeyboard.appex`) and multiline/Return/Tab/hotkey input, allows launching arbitrary iOS bundle IDs, URLs, and Shortcuts, and adds an opt-in **embedded MCP Server** (`Settings → MCP Server`, disabled and loopback-only by default, Bearer-token protected). If you enable LAN MCP access, any client on that network holding the Bearer token can trigger autonomous phone actions, read replies, and capture screenshots over plain HTTP on the local network.
 >    - Actual harms include **accidental message sending, unauthorized payments or orders, data deletion, unintended account or system-setting changes, prompt injection from untrusted on-screen content (messages, web pages, notifications), credential theft, and runaway actions**.
 >    - **Pausing, disconnecting, or stopping a session cannot undo actions already executed on the phone.** Server-side model/platform policies (such as OpenAI's own backend refusal rules) are outside client control and do not guarantee safety either.
 > 3. **Precautions（使用防护建议）**
@@ -48,6 +48,7 @@ This fork removes client-side UI/input/confirmation restrictions in `JuanQuenga/
 
 | Area | Files | Changes |
 |---|---|---|
+| **Built-in Streamable HTTP MCP Server & Text Prompts** | `Sources/CellUse/MCPProtocol.swift`<br>`Examples/CellUseDemo/SkydiveMCPServer.swift`<br>`Examples/CellUseDemo/GlideLive.swift`<br>`Examples/CellUseDemo/GlideAccount.swift`<br>`Examples/CellUseDemo/GlideHome.swift`<br>`Scripts/skydive-mcp-bridge.py` | Added a standards-compliant Streamable HTTP MCP server (`POST /mcp`, JSON-RPC 2.0, `2025-03-26`, off by default, loopback-only `127.0.0.1:47892` by default with optional LAN toggle and Keychain-stored 256-bit Bearer token). Supports initial `session.input` and mid-session `input.text.append` typed prompts, `session.created` / `input.accepted` tracking, muted-mic text sessions, 8 MCP tools (`skydive_send_prompt`, `skydive_status`, `skydive_start_session`, `skydive_stop_session`, `skydive_pause`, `skydive_resume`, `skydive_get_replies`, `skydive_screenshot`), an in-app text prompt bar, and a desktop stdio/USB bridge (`Scripts/skydive-mcp-bridge.py`). |
 | **IME-Free Direct Unicode Keyboard Extension** | `Examples/SkydiveKeyboard/KeyboardViewController.swift`<br>`Config/Keyboard.plist`<br>`Runtime/Sources/CellUseRuntime/KeyboardBridge.swift`<br>`project.yml` | Added bundled `SkydiveKeyboard.appex` (`UIInputViewController`, `RequestsOpenAccess=true`, no App Group required) connected to the host app over IPv4 loopback (`127.0.0.1:47891`, NDJSON). Injects arbitrary Chinese, English, Emoji, and multi-line text directly via `textDocumentProxy.insertText(_:)`—completely immune to Shuangpin, Wubi, Pinyin, Sogou, or WeChat IMEs, without touching `UIPasteboard` or switching foreground apps. Includes a built-in **Settings → Skydive Keyboard** setup guide & live tester. |
 | **Core Action & Input Protocol** | `Sources/CellUse/PhoneAgent.swift`<br>`Sources/CellUse/PhoneInputDelivery.swift`<br>`Sources/CellUse/PhoneActionRunner.swift`<br>`Runtime/Sources/CellUseRuntime/CellUseRuntime.swift` | Added `PhoneKey`, `PhoneKeyModifiers`, `PhoneButton`, `multiTap`, `longPress`, `key`, `shortcut`, and `button` actions, and unified `.insertText(String)` delivery. `CellUseRuntime.deliverText` sends directly through `SkydiveKeyboardBridge` if active, otherwise auto-cycles installed keyboards via MRU-aware `Ctrl+Space` (holding `Ctrl` while pulsing `Space` 1–5 times), with automatic ASCII HID / clipboard fallback for password fields or before keyboard setup. Raised text payload cap to 32,768 UTF-8 bytes, swipe duration to `0.05...5.0s`, and `PhoneActionRunner.Configuration.valid` upper bounds to `1000` / `2000`. |
 | **Rust Bridge, HID Modifier Timing & Arbitrary App Launch** | `Patches/quick-launch.rs`<br>`Examples/CellUseDemo/SkydiveBridge.h`<br>`Scripts/build-glide-pairing.sh`<br>`Examples/CellUseDemo/AppLink.swift` | Fixed `DeviceHubFFI` HID modifier sequencing so `Command`/`Control`/`Option`/`Shift` press down before the key edge and release after the key edge (fixing `Cmd+V`, `Cmd+A`, `Ctrl+Space`, etc., and supporting repeated `Space` pulses while `Ctrl` stays held for iOS MRU keyboard switching). Added `skydive_launch_bundle(const char *)` for arbitrary iOS bundle IDs plus Shortcuts/URLs via `AppLink`, and relaxed `png_input_command_allowed` for all `HardwareButton`/`Rotate`/`ReleaseAllInput` commands. |
@@ -55,7 +56,7 @@ This fork removes client-side UI/input/confirmation restrictions in `JuanQuenga/
 | **Session Loop & Safety/Confirm Handling** | `Examples/CellUseDemo/GlideLive.swift`<br>`Examples/CellUseDemo/GlideAccount.swift` | Disabled client-side `computer.safety.*` blocking and auto-approved `computer.confirm`; removed permanent `failedLaunches` blacklisting; prevented non-fatal post-connect `error` events from terminating an active session; raised `wait`/`sleep` cap to `10s`; removed client system-prompt prohibitions on sending, ordering, permissions, links, and shortcuts while documenting direct Unicode input via `SkydiveKeyboard` and arbitrary `[[skydive:...]]`. |
 | **App UI & On-Device Runner Limits** | `Examples/CellUseDemo/GlideAgent.swift`<br>`Examples/CellUseDemo/GlidePanel.swift`<br>`Examples/CellUseDemo/GlideHome.swift`<br>`Examples/CellUseDemo/OnDeviceAgentRun.swift` | Removed the 3-action cap and 6% tap margins in the local vision runner, removed extra pre-start confirmation alerts, defaulted `shareConsent` and `alarmRoutine` to `true`, and raised `OnDeviceAgentRun` Glide limits to 100 actions / 300s. |
 | **Free-Account (LocalDevVPN) Build Support** | `Scripts/patch-free-account.py`<br>`.github/workflows/build-free-ipa.yml` | Added optional free Apple ID patching (removes embedded `GlideTunnel` extension and Network Extension entitlement so Personal Team accounts can sign the IPA and route via external `LocalDevVPN`) and a ready-to-run `xcode-27` GitHub Actions workflow. |
-| **Unit Tests** | `Tests/CellUseTests/PhoneInputTests.swift`<br>`Runtime/Tests/CellUseRuntimeTests/CellUseRuntimeTests.swift` | Updated Swift Testing assertions for unified `.insertText`, relaxed limits, multi-tap, and keyboard shortcuts, plus added a real `127.0.0.1` loopback TCP end-to-end test for `SkydiveKeyboardBridge` and ASCII HID fallback. |
+| **Unit Tests** | `Tests/CellUseTests/PhoneInputTests.swift`<br>`Tests/CellUseTests/MCPProtocolTests.swift`<br>`Runtime/Tests/CellUseRuntimeTests/CellUseRuntimeTests.swift` | Updated Swift Testing assertions for unified `.insertText`, relaxed limits, multi-tap, and keyboard shortcuts; added pure-Swift MCP HTTP/Bearer/JSON-RPC tests (`MCPProtocolTests.swift`); and added a real `127.0.0.1` loopback TCP end-to-end test for `SkydiveKeyboardBridge` and ASCII HID fallback. |
 
 > [!NOTE]
 > - `Scripts/build-macos.sh` runs `python3 Scripts/test-bootstrap.py`, `swift test`, and `swift test --package-path Runtime` (all updated and verified). Upstream's optional `Scripts/test-live.sh` still reflects upstream's stricter command-rejection assertions.
@@ -114,6 +115,41 @@ To apply the free-account patch locally before running `Scripts/build-macos.sh`:
 python3 Scripts/patch-free-account.py . --bundle-id com.example.skydive
 bash Scripts/build-macos.sh
 ```
+
+---
+
+## MCP Server Usage / MCP 接入方式
+
+Skydive includes an opt-in **Streamable HTTP MCP Server** (`POST /mcp`, MCP `2025-03-26`) so external AI agents (Claude, Codex, Cursor, pi, custom orchestrators) can send high-level Chinese or English prompts straight to Skydive instead of driving individual taps over WDA.
+
+1. Open **Skydive → Settings → MCP Server**, turn on **Enable MCP Server**, and tap **Copy Bearer token** (or **Copy MCP client config JSON**).
+   - Keep **Allow LAN / Wi-Fi connections** **OFF** if connecting over USB (recommended — binds `127.0.0.1:47892` only).
+   - Turn **Allow LAN / Wi-Fi connections** **ON** only on a trusted LAN / Tailscale network to connect wirelessly via `http://<IPHONE_IP>:47892/mcp`.
+2. **Streamable HTTP MCP client** (over trusted LAN / Tailscale):
+   ```json
+   {
+     "mcpServers": {
+       "skydive": {
+         "url": "http://192.0.2.10:47892/mcp",
+         "headers": {
+           "Authorization": "Bearer YOUR_SKYDIVE_MCP_TOKEN"
+         }
+       }
+     }
+   }
+   ```
+3. **Stdio / USB-only MCP client** (works even in Loopback-Only mode via `usbmuxd`):
+   ```sh
+   SKYDIVE_MCP_TOKEN=YOUR_SKYDIVE_MCP_TOKEN python3 Scripts/skydive-mcp-bridge.py --usb
+   ```
+   Or over Wi-Fi/Tailscale for stdio-only clients:
+   ```sh
+   SKYDIVE_MCP_TOKEN=YOUR_SKYDIVE_MCP_TOKEN python3 Scripts/skydive-mcp-bridge.py --url http://192.0.2.10:47892/mcp
+   ```
+4. **Exposed MCP tools**: `skydive_send_prompt`, `skydive_status`, `skydive_start_session`, `skydive_stop_session`, `skydive_pause`, `skydive_resume`, `skydive_get_replies`, `skydive_screenshot`.
+
+> [!NOTE]
+> iOS suspends idle background apps. Keep Skydive in the foreground (or already in an active live session with muted-mic audio keepalive via `skydive_start_session`) so MCP requests arrive reliably.
 
 ---
 
