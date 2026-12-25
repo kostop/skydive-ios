@@ -8,6 +8,9 @@ import ImageIO
 import Network
 import Observation
 import Security
+#if canImport(UIKit)
+import UIKit
+#endif
 import UniformTypeIdentifiers
 
 /// Queue-isolated TCP/HTTP transport for the embedded Streamable HTTP MCP server.
@@ -26,6 +29,9 @@ private final class MCPHTTPTransport: @unchecked Sendable {
 
     private var listener: NWListener?
     private var listenerID = UUID()
+    private var isListening = false
+    private var desiredConfig: (port: UInt16, allowLAN: Bool)?
+    private var retryWork: DispatchWorkItem?
     private var connections: [UUID: ConnState] = [:]
 
     init(
@@ -38,12 +44,27 @@ private final class MCPHTTPTransport: @unchecked Sendable {
 
     func start(port: UInt16, allowLAN: Bool) {
         queue.async { [weak self] in
+            self?.desiredConfig = (port, allowLAN)
             self?.startLocked(port: port, allowLAN: allowLAN)
+        }
+    }
+
+    /// Re-binds the TCP listener if iOS reclaimed the socket while suspended in background.
+    func ensureStarted(port: UInt16, allowLAN: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let sameConfig = self.desiredConfig?.port == port && self.desiredConfig?.allowLAN == allowLAN
+            if self.listener != nil && self.isListening && sameConfig {
+                return
+            }
+            self.desiredConfig = (port, allowLAN)
+            self.startLocked(port: port, allowLAN: allowLAN)
         }
     }
 
     func stop() {
         queue.async { [weak self] in
+            self?.desiredConfig = nil
             self?.stopLocked()
         }
     }
@@ -63,6 +84,10 @@ private final class MCPHTTPTransport: @unchecked Sendable {
             let newListener = allowLAN
                 ? try NWListener(using: params, on: nwPort)
                 : try NWListener(using: params)
+            if allowLAN {
+                // Advertise on local Wi-Fi via Bonjour only when allowLAN is explicitly enabled.
+                newListener.service = NWListener.Service(name: "SkydiveMCP", type: "_skydive-mcp._tcp")
+            }
             let lid = UUID()
             self.listener = newListener
             self.listenerID = lid
@@ -71,12 +96,20 @@ private final class MCPHTTPTransport: @unchecked Sendable {
                 guard let self, self.listenerID == lid else { return }
                 switch state {
                 case .ready:
+                    self.isListening = true
+                    self.retryWork?.cancel()
+                    self.retryWork = nil
                     self.onState(true, "")
                 case let .failed(error):
+                    self.isListening = false
                     self.listener?.cancel()
                     self.listener = nil
                     self.onState(false, error.localizedDescription)
+                    // iOS reclaims listening sockets when suspending the app in background;
+                    // schedule an automatic re-bind so waking the app restores port 47892.
+                    self.scheduleRetryLocked()
                 case .cancelled:
+                    self.isListening = false
                     self.listener = nil
                     self.onState(false, "")
                 default:
@@ -88,11 +121,28 @@ private final class MCPHTTPTransport: @unchecked Sendable {
             }
             newListener.start(queue: queue)
         } catch {
+            self.isListening = false
             onState(false, error.localizedDescription)
+            scheduleRetryLocked()
         }
     }
 
+    private func scheduleRetryLocked() {
+        guard desiredConfig != nil else { return }
+        retryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let current = self.desiredConfig else { return }
+            guard self.listener == nil || !self.isListening else { return }
+            self.startLocked(port: current.port, allowLAN: current.allowLAN)
+        }
+        retryWork = work
+        queue.asyncAfter(deadline: .now() + .seconds(1), execute: work)
+    }
+
     private func stopLocked() {
+        retryWork?.cancel()
+        retryWork = nil
+        isListening = false
         listener?.cancel()
         listener = nil
         for state in connections.values {
@@ -267,6 +317,7 @@ final class SkydiveMCPServer {
     @ObservationIgnored private weak var account: GlideAccount?
     @ObservationIgnored private weak var live: GlideLive?
     @ObservationIgnored private var promptInFlight = false
+    @ObservationIgnored private var foregroundObservers: [NSObjectProtocol] = []
 
     init() {
         // Default to enabled on 127.0.0.1 loopback only (USB usbmuxd reachable,
@@ -286,7 +337,34 @@ final class SkydiveMCPServer {
         self.model = model
         self.account = account
         self.live = live
+        installForegroundObserversIfNeeded()
         applySettings()
+    }
+
+    func ensureListening() {
+        guard enabled else { return }
+        if transport == nil {
+            applySettings()
+        } else {
+            transport?.ensureStarted(port: port, allowLAN: allowLAN)
+        }
+    }
+
+    private func installForegroundObserversIfNeeded() {
+        #if canImport(UIKit)
+        guard foregroundObservers.isEmpty else { return }
+        let names: [Notification.Name] = [
+            UIApplication.willEnterForegroundNotification,
+            UIApplication.didBecomeActiveNotification,
+        ]
+        foregroundObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.ensureListening()
+                }
+            }
+        }
+        #endif
     }
 
     func rotateToken() {

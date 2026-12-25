@@ -72,24 +72,29 @@ def resolve_token(cli_token: str, cli_token_file: str) -> str:
     return ""
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument(
+        "--auto",
+        action="store_true",
+        help="Auto-select transport (default): use USB usbmuxd when plugged in, falling back to $SKYDIVE_MCP_URL over Wi-Fi/LAN.",
+    )
+    mode.add_argument(
         "--url",
-        default=os.environ.get("SKYDIVE_MCP_URL", ""),
-        help="Skydive MCP endpoint URL (e.g. http://192.0.2.10:47892/mcp). Defaults to $SKYDIVE_MCP_URL.",
+        default="",
+        help="Force HTTP URL mode (e.g. http://192.0.2.10:47892/mcp). In --auto mode, $SKYDIVE_MCP_URL is used as Wi-Fi fallback.",
     )
     mode.add_argument(
         "--usb",
         action="store_true",
-        help="Connect directly to the iPhone over USB (usbmuxd -> 127.0.0.1:<port>) using pymobiledevice3.",
+        help="Force direct USB mode (usbmuxd -> 127.0.0.1:<port>) using pymobiledevice3.",
     )
     p.add_argument(
         "--port",
         type=int,
         default=int(os.environ.get("SKYDIVE_MCP_PORT", "47892")),
-        help="Target port on iPhone when using --usb (default: 47892).",
+        help="Target port on iPhone when using USB mode (default: 47892).",
     )
     p.add_argument(
         "--udid",
@@ -123,11 +128,21 @@ def parse_args() -> argparse.Namespace:
         help="Per-request timeout in seconds (default: 160).",
     )
     p.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run a quick non-intrusive connection health check (USB/URL/token/port) and exit.",
+    )
+    p.add_argument(
+        "--wake",
+        action="store_true",
+        help="With --doctor, allow waking Skydive over USB if port 47892 is asleep.",
+    )
+    p.add_argument(
         "--self-test",
         action="store_true",
         help="Run a local parser/framing/switch helper self-test and exit.",
     )
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def _http_post_url(url: str, token: str, payload: bytes, timeout: float) -> tuple[int, bytes]:
@@ -216,24 +231,20 @@ async def _discover_skydive_bundle_id(udid: str, configured: str) -> str:
     raise RuntimeError("Skydive app not found on USB iPhone. Pass --bundle-id explicitly.")
 
 
-async def _usb_launch_or_kill_skydive(udid: str, bundle_id: str, *, kill: bool) -> bool:
+async def _usb_launch_or_kill_skydive(
+    udid: str,
+    bundle_id: str,
+    *,
+    kill: bool,
+    kill_existing: bool = False,
+) -> bool:
     """Wakes/launches or terminates Skydive over USB CoreDevice RSD (never uses WDA)."""
-    from pymobiledevice3.remote import userspace_tunnel
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
     from pymobiledevice3.remote.core_device.app_service import AppServiceService
     from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
     from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
-    from pymobiledevice3.lockdown import create_using_usbmux
 
-    lockdown = await create_using_usbmux(serial=udid or None)
-    tunnel = UserspaceRsdTunnel()
-    original = userspace_tunnel.create_using_usbmux
-
-    async def selected_lockdown(**_kwargs: Any):
-        return lockdown
-
-    userspace_tunnel.create_using_usbmux = selected_lockdown
-    rsd = None
+    tunnel = UserspaceRsdTunnel(serial=udid or None)
     try:
         rsd = await asyncio.wait_for(tunnel.aopen(), timeout=20.0)
         if kill:
@@ -246,19 +257,13 @@ async def _usb_launch_or_kill_skydive(udid: str, bundle_id: str, *, kill: bool) 
                     return True
         else:
             async with AppServiceService(rsd) as svc:
-                await svc.launch_application(bundle_id, [], False, False, {})
+                await svc.launch_application(bundle_id, [], kill_existing, False, {})
             return True
     finally:
-        userspace_tunnel.create_using_usbmux = original
         try:
             await tunnel.aclose()
         except Exception:
             pass
-        if rsd is None:
-            try:
-                await lockdown.close()
-            except Exception:
-                pass
 
 
 async def _raw_usb_post(target: Any, port: int, token: str, payload: bytes, timeout: float) -> tuple[int, bytes]:
@@ -286,6 +291,17 @@ async def _raw_usb_post(target: Any, port: int, token: str, payload: bytes, time
         sock.close()
 
 
+class _USBBridgeCache:
+    """In-memory cache for USB device handle and Skydive bundle ID (no secrets persisted)."""
+
+    def __init__(self) -> None:
+        self.device: Any = None
+        self.bundle_by_serial: dict[str, str] = {}
+
+    def invalidate_device(self) -> None:
+        self.device = None
+
+
 async def _http_post_usb(
     port: int,
     udid: str,
@@ -296,58 +312,222 @@ async def _http_post_usb(
     bundle_id: str = "",
     auto_wake: bool = True,
     parsed_obj: Any = None,
+    cache: _USBBridgeCache | None = None,
 ) -> tuple[int, bytes]:
-    try:
-        target = await _find_usb_device(udid)
-    except ImportError as exc:
-        raise RuntimeError("USB mode requires pymobiledevice3 (pip install pymobiledevice3)") from exc
+    used_cached_dev = False
+    if cache is not None and cache.device is not None:
+        target = cache.device
+        used_cached_dev = True
+    else:
+        try:
+            target = await _find_usb_device(udid)
+        except ImportError as exc:
+            raise RuntimeError("USB mode requires pymobiledevice3 (pip install pymobiledevice3)") from exc
+        if cache is not None:
+            cache.device = target
 
     is_off, wants_close = _is_turn_off_call(parsed_obj)
     try:
         status, body = await _raw_usb_post(target, port, token, payload, timeout)
     except Exception as first_err:
-        if is_off:
-            # Already asleep/closed: succeed cleanly without waking Skydive.
-            req_id = parsed_obj.get("id") if isinstance(parsed_obj, dict) else None
-            msg = "Skydive is already off / asleep (MCP port not listening)."
-            return 200, json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": [{"type": "text", "text": msg}], "isError": False},
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-
-        if not auto_wake:
-            raise first_err
-
-        # Wake Skydive cleanly over USB CoreDevice (never WDA) and retry once port 47892 comes up.
-        bid = await _discover_skydive_bundle_id(target.serial, bundle_id)
-        await _usb_launch_or_kill_skydive(target.serial, bid, kill=False)
-        deadline = time.monotonic() + 8.0
-        last_exc: Exception = first_err
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.45)
+        # If the cached usbmuxd device handle went stale (e.g. cable replug), refresh once.
+        if used_cached_dev and cache is not None:
+            cache.invalidate_device()
             try:
+                target = await _find_usb_device(udid)
+                cache.device = target
                 status, body = await _raw_usb_post(target, port, token, payload, timeout)
-                break
-            except Exception as exc:
-                last_exc = exc
-        else:
-            raise RuntimeError(
-                f"Woke Skydive ({bid}) over USB, but MCP port {port} did not become ready: {last_exc}"
-            ) from last_exc
+                first_err = None  # type: ignore[assignment]
+            except Exception as refreshed_err:
+                first_err = refreshed_err
+
+        if first_err is not None:
+            if is_off:
+                # Already asleep/closed: succeed cleanly without waking Skydive.
+                req_id = parsed_obj.get("id") if isinstance(parsed_obj, dict) else None
+                msg = "Skydive is already off / asleep (MCP port not listening)."
+                return 200, json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"content": [{"type": "text", "text": msg}], "isError": False},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+
+            if not auto_wake:
+                raise first_err
+
+            # Fast 2-phase USB CoreDevice wake (never WDA):
+            # Phase 1 (1.2s): warm wake (instant when iOS re-binds NWListener on foreground).
+            # Phase 2 (6.0s): cold restart (kill_existing=True) if iOS reclaimed the stale socket.
+            serial = getattr(target, "serial", "")
+            bid = bundle_id.strip() or (cache.bundle_by_serial.get(serial, "") if cache else "")
+            if not bid:
+                bid = await _discover_skydive_bundle_id(serial, bundle_id)
+                if cache is not None and serial:
+                    cache.bundle_by_serial[serial] = bid
+
+            last_exc: Exception = first_err
+            recovered = False
+            for kill_existing, wait_window, poll_step in ((False, 1.2, 0.25), (True, 6.0, 0.30)):
+                await _usb_launch_or_kill_skydive(
+                    serial, bid, kill=False, kill_existing=kill_existing
+                )
+                deadline = time.monotonic() + wait_window
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(poll_step)
+                    try:
+                        status, body = await _raw_usb_post(target, port, token, payload, timeout)
+                        recovered = True
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                if recovered:
+                    break
+            if not recovered:
+                raise RuntimeError(
+                    f"Woke Skydive ({bid}) over USB (including cold restart), but MCP port {port} did not become ready: {last_exc}"
+                ) from last_exc
 
     if is_off and wants_close and status == 200:
         try:
-            bid = await _discover_skydive_bundle_id(target.serial, bundle_id)
+            serial = getattr(target, "serial", "")
+            bid = bundle_id.strip() or (cache.bundle_by_serial.get(serial, "") if cache else "")
+            if not bid:
+                bid = await _discover_skydive_bundle_id(serial, bundle_id)
+                if cache is not None and serial:
+                    cache.bundle_by_serial[serial] = bid
             await asyncio.sleep(0.35)
-            await _usb_launch_or_kill_skydive(target.serial, bid, kill=True)
+            await _usb_launch_or_kill_skydive(serial, bid, kill=True)
         except Exception:
             pass
 
     return status, body
+
+
+async def _dispatch_request(
+    *,
+    mode: str,
+    fallback_url: str,
+    port: int,
+    udid: str,
+    token: str,
+    payload: bytes,
+    timeout: float,
+    bundle_id: str,
+    auto_wake: bool,
+    parsed_obj: Any,
+    cache: _USBBridgeCache,
+) -> tuple[int, bytes]:
+    if mode == "url":
+        return _http_post_url(fallback_url, token, payload, timeout)
+    if mode == "usb":
+        return await _http_post_usb(
+            port,
+            udid,
+            token,
+            payload,
+            timeout,
+            bundle_id=bundle_id,
+            auto_wake=auto_wake,
+            parsed_obj=parsed_obj,
+            cache=cache,
+        )
+    # Auto mode: prefer USB when plugged in, seamlessly fall back to configured Wi-Fi/LAN URL.
+    try:
+        return await _http_post_usb(
+            port,
+            udid,
+            token,
+            payload,
+            timeout,
+            bundle_id=bundle_id,
+            auto_wake=auto_wake,
+            parsed_obj=parsed_obj,
+            cache=cache,
+        )
+    except Exception as usb_err:
+        if fallback_url:
+            return _http_post_url(fallback_url, token, payload, timeout)
+        raise usb_err
+
+
+async def _run_doctor(args: argparse.Namespace) -> int:
+    token = resolve_token(args.token, args.token_file)
+    token_source = "missing"
+    if args.token.strip():
+        token_source = "cli"
+    elif os.environ.get("SKYDIVE_MCP_TOKEN", "").strip():
+        token_source = "env"
+    elif token:
+        token_source = "file"
+
+    fallback_url = args.url.strip() or os.environ.get("SKYDIVE_MCP_URL", "").strip()
+    report: dict[str, Any] = {
+        "token": token_source,
+        "usb_connected": False,
+        "usb_port": args.port,
+        "usb_port_listening": False,
+        "url_configured": bool(fallback_url),
+        "skydive_status": None,
+    }
+
+    cache = _USBBridgeCache()
+    dev = None
+    try:
+        dev = await _find_usb_device(args.udid)
+        report["usb_connected"] = True
+        cache.device = dev
+        try:
+            sock = await dev.connect(args.port)
+            sock.close()
+            report["usb_port_listening"] = True
+        except Exception as exc:
+            report["usb_port_error"] = type(exc).__name__
+    except Exception as exc:
+        report["usb_error"] = str(exc)
+
+    if token and (report["usb_port_listening"] or (report["usb_connected"] and args.wake) or fallback_url):
+        probe_payload = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "skydive_status", "arguments": {}}}
+        ).encode("utf-8")
+        mode = "url" if args.url.strip() else ("usb" if args.usb else "auto")
+        try:
+            status, body = await _dispatch_request(
+                mode=mode,
+                fallback_url=fallback_url,
+                port=args.port,
+                udid=args.udid,
+                token=token,
+                payload=probe_payload,
+                timeout=min(args.timeout, 15.0),
+                bundle_id=args.bundle_id,
+                auto_wake=args.wake,
+                parsed_obj={"method": "tools/call", "params": {"name": "skydive_status", "arguments": {}}},
+                cache=cache,
+            )
+            if status == 200:
+                parsed = json.loads(body.decode("utf-8"))
+                txt = parsed.get("result", {}).get("content", [{}])[0].get("text", "")
+                try:
+                    st = json.loads(txt)
+                    report["skydive_status"] = {
+                        "signedIn": st.get("signedIn"),
+                        "sessionActive": st.get("sessionActive"),
+                        "idleSleepSeconds": st.get("idleSleepSeconds"),
+                        "mcpAllowLAN": st.get("mcpAllowLAN"),
+                    }
+                    report["usb_port_listening"] = True
+                except Exception:
+                    report["skydive_status"] = "ok"
+            else:
+                report["http_status"] = status
+        except Exception as exc:
+            report["probe_error"] = str(exc)
+
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0 if (report["token"] != "missing" and (report["usb_connected"] or report["url_configured"])) else 1
 
 
 def _rpc_error(req_id: Any, code: int, message: str) -> bytes:
@@ -375,73 +555,88 @@ def main() -> None:
         _self_test()
         return
 
-    token = resolve_token(args.token, args.token_file)
-    if not token:
-        raise SystemExit(
-            "Missing Bearer token: set SKYDIVE_MCP_TOKEN, pass --token/--token-file, "
-            f"or save it to {_default_token_file()}."
-        )
-    if not args.usb and not args.url:
-        raise SystemExit("Specify --url http://<IPHONE_IP>:47892/mcp (or SKYDIVE_MCP_URL) or --usb.")
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        if args.doctor:
+            raise SystemExit(loop.run_until_complete(_run_doctor(args)))
 
-    stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
+        token = resolve_token(args.token, args.token_file)
+        if not token:
+            raise SystemExit(
+                "Missing Bearer token: set SKYDIVE_MCP_TOKEN, pass --token/--token-file, "
+                f"or save it to {_default_token_file()}."
+            )
 
-    for raw_line in stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        req_id: Any = None
-        is_notification = False
-        parsed_obj: Any = None
-        try:
-            obj = json.loads(line.decode("utf-8"))
-            if isinstance(obj, dict):
-                parsed_obj = obj
-                if "id" in obj:
-                    req_id = obj["id"]
-                else:
-                    is_notification = True
-        except Exception:
-            pass
+        fallback_url = args.url.strip() or os.environ.get("SKYDIVE_MCP_URL", "").strip()
+        if args.url.strip():
+            mode = "url"
+        elif args.usb:
+            mode = "usb"
+        else:
+            mode = "auto"
 
-        try:
-            if args.usb:
-                status, body = asyncio.run(
-                    _http_post_usb(
-                        args.port,
-                        args.udid,
-                        token,
-                        line,
-                        args.timeout,
+        cache = _USBBridgeCache()
+        stdin = sys.stdin.buffer
+        stdout = sys.stdout.buffer
+
+        for raw_line in stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            req_id: Any = None
+            is_notification = False
+            parsed_obj: Any = None
+            try:
+                obj = json.loads(line.decode("utf-8"))
+                if isinstance(obj, dict):
+                    parsed_obj = obj
+                    if "id" in obj:
+                        req_id = obj["id"]
+                    else:
+                        is_notification = True
+            except Exception:
+                pass
+
+            try:
+                status, body = loop.run_until_complete(
+                    _dispatch_request(
+                        mode=mode,
+                        fallback_url=fallback_url,
+                        port=args.port,
+                        udid=args.udid,
+                        token=token,
+                        payload=line,
+                        timeout=args.timeout,
                         bundle_id=args.bundle_id,
                         auto_wake=not args.no_auto_wake,
                         parsed_obj=parsed_obj,
+                        cache=cache,
                     )
                 )
-            else:
-                status, body = _http_post_url(args.url, token, line, args.timeout)
-        except Exception as exc:
-            if not is_notification:
-                stdout.write(_rpc_error(req_id, -32000, f"Skydive MCP transport error: {exc}") + b"\n")
+            except Exception as exc:
+                if not is_notification:
+                    stdout.write(_rpc_error(req_id, -32000, f"Skydive MCP transport error: {exc}") + b"\n")
+                    stdout.flush()
+                continue
+
+            if is_notification or status in (202, 204) or not body.strip():
+                continue
+
+            if status == 401:
+                stdout.write(_rpc_error(req_id, -32001, "Unauthorized: check SKYDIVE_MCP_TOKEN.") + b"\n")
                 stdout.flush()
-            continue
+                continue
 
-        if is_notification or status in (202, 204) or not body.strip():
-            continue
-
-        if status == 401:
-            stdout.write(_rpc_error(req_id, -32001, "Unauthorized: check SKYDIVE_MCP_TOKEN.") + b"\n")
+            # Normalize to single-line NDJSON for MCP stdio clients.
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+                stdout.write(json.dumps(parsed, ensure_ascii=False).encode("utf-8") + b"\n")
+            except Exception:
+                stdout.write(_rpc_error(req_id, -32002, f"Unexpected HTTP {status} from Skydive MCP server.") + b"\n")
             stdout.flush()
-            continue
-
-        # Normalize to single-line NDJSON for MCP stdio clients.
-        try:
-            parsed = json.loads(body.decode("utf-8"))
-            stdout.write(json.dumps(parsed, ensure_ascii=False).encode("utf-8") + b"\n")
-        except Exception:
-            stdout.write(_rpc_error(req_id, -32002, f"Unexpected HTTP {status} from Skydive MCP server.") + b"\n")
-        stdout.flush()
+    finally:
+        loop.close()
 
 
 if __name__ == "__main__":
