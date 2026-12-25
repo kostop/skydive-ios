@@ -388,6 +388,88 @@ async fn handle_keyboard_intent_with_sink(
                         if let Err(failure) = release_all_inputs_bounded(
                             &mut cleanup, &mut universal_hid, 0, &mut indigo_hid,
                         ).await {'''),
+# The motion sensor reports how the phone is held, not how the app is drawn: games
+# force landscape while the phone lies flat or stays upright. Let the screenshot
+# shape decide portrait vs landscape and use the sensor only to pick the side.
+('''    let mut previous_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),
+        orientation.current_orientation()).await?;''', '''    // Fail early if the orientation service is unusable; each frame re-reads it below.
+    stage(INPUT_TIMEOUT, orientation_state_failed(), orientation.current_orientation()).await?;
+    let mut last_landscape = DhOrientation::LandscapeLeft;
+    let mut previous_display: Option<DhOrientation> = None;'''),
+('''                    if probe_orientation_matches(dimensions, &previous_orientation, &after) {
+                        if let Err(failure) = publish_probe_screenshot(emitter, screenshot, dimensions, &after) {''', '''                    if let Ok(side @ (DhOrientation::LandscapeLeft | DhOrientation::LandscapeRight)) =
+                        effective_orientation(&after.orientation, &after.non_flat_orientation) {
+                        last_landscape = side;
+                    }
+                    // Publish once two consecutive frames agree, so input never targets a
+                    // half-rotated screen.
+                    let display = probe_display_orientation(dimensions, &after, last_landscape);
+                    let stable = display.is_some() && display == previous_display;
+                    previous_display = display;
+                    if let (true, Some(display)) = (stable, display) {
+                        if let Err(failure) = publish_probe_screenshot(emitter, screenshot, dimensions, &after, display) {'''),
+('                    previous_orientation = after;\n', ''),
+('''    after: &OrientationState,
+) -> Result<(), PublicFailure> {
+    let mut geometry = DhDisplayGeometry {''', '''    after: &OrientationState,
+    display: DhOrientation,
+) -> Result<(), PublicFailure> {
+    let mut geometry = DhDisplayGeometry {'''),
+('''    update_geometry_orientation(&mut geometry, after)?;
+    emitter.display_geometry(geometry)?;
+    emitter.screenshot(screenshot, dimensions)?;''', '''    geometry.orientation = display as u32;
+    geometry.non_flat_orientation = orientation_value(&after.non_flat_orientation) as u32;
+    geometry.orientation_locked = u8::from(after.locked);
+    emitter.display_geometry(geometry)?;
+    emitter.screenshot(screenshot, dimensions)?;'''),
+('''fn probe_orientation_matches(
+    dimensions: crate::png::PngDimensions,
+    before: &OrientationState,
+    after: &OrientationState,
+) -> bool {
+    let Ok(before_orientation) = effective_orientation(&before.orientation, &before.non_flat_orientation) else {
+        return false;
+    };
+    let Ok(after_orientation) = effective_orientation(&after.orientation, &after.non_flat_orientation) else {
+        return false;
+    };
+    let landscape = matches!(after_orientation, DhOrientation::LandscapeLeft | DhOrientation::LandscapeRight);
+    before_orientation == after_orientation
+        && if landscape { dimensions.width > dimensions.height } else { dimensions.width < dimensions.height }
+}''', '''/// Orientation of a captured screenshot. Its shape decides portrait vs landscape;
+/// the sensor only chooses the landscape side, falling back to the last side seen
+/// (initially Dynamic Island on the left, which iOS uses for landscape-only apps
+/// while the phone is upright or flat). Face ID iPhones never draw upside down.
+fn probe_display_orientation(
+    dimensions: crate::png::PngDimensions,
+    sensor: &OrientationState,
+    last_landscape: DhOrientation,
+) -> Option<DhOrientation> {
+    if dimensions.width == dimensions.height {
+        return None;
+    }
+    if dimensions.width < dimensions.height {
+        return Some(DhOrientation::Portrait);
+    }
+    Some(match effective_orientation(&sensor.orientation, &sensor.non_flat_orientation) {
+        Ok(side @ (DhOrientation::LandscapeLeft | DhOrientation::LandscapeRight)) => side,
+        _ => last_landscape,
+    })
+}'''),
+('''        assert!(probe_orientation_matches(wide, &left, &left));
+        assert!(probe_orientation_matches(wide, &right, &right));
+        assert!(probe_orientation_matches(tall, &portrait, &portrait));
+        assert!(!probe_orientation_matches(wide, &left, &right));
+        assert!(!probe_orientation_matches(wide, &portrait, &portrait));
+        assert!(!probe_orientation_matches(tall, &right, &right));''', '''        let square = crate::png::PngDimensions { width: 1000, height: 1000 };
+        let fallback = DhOrientation::LandscapeLeft;
+        assert!(probe_display_orientation(wide, &left, fallback) == Some(DhOrientation::LandscapeLeft));
+        assert!(probe_display_orientation(wide, &right, fallback) == Some(DhOrientation::LandscapeRight));
+        // Games force landscape while the phone is upright or lying flat.
+        assert!(probe_display_orientation(wide, &portrait, fallback) == Some(fallback));
+        assert!(probe_display_orientation(wide, &portrait, DhOrientation::LandscapeRight) == Some(DhOrientation::LandscapeRight));
+        assert!(probe_display_orientation(tall, &right, fallback) == Some(DhOrientation::Portrait));
+        assert!(probe_display_orientation(square, &left, fallback).is_none());'''),
 ('    emitter.listener_ready(port)?;', '''    emitter.listener_ready(port)?;
     let code = PairableHost::<RpPairingSocket<TcpStream>>::new_code();
     emitter.pairing_code(code.to_string())?;'''),
