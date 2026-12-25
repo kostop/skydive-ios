@@ -219,22 +219,43 @@ public final class CellUseRuntime {
         return true
     }
 
-    private static func keyboardSwitchMaxDepth() -> Int {
+    private static let preferredDepthKey = "skydive.keyboard.switchDepth"
+
+    private static func installedKeyboardCount() -> Int? {
         #if canImport(UIKit)
         if let keyboards = UserDefaults.standard.array(forKey: "AppleKeyboards") as? [String], !keyboards.isEmpty {
-            return min(max(keyboards.count + 1, 4), 6)
+            return keyboards.count
         }
         #endif
-        return 5
+        return nil
+    }
+
+    /// Ctrl+Space depths to try, in order, until SkydiveKeyboard connects.
+    ///
+    /// Each attempt starts from wherever the previous one left the keyboard. iOS may
+    /// order the switcher by recent use, by the Settings list, or reset after the
+    /// virtual keyboard detaches. Escalating depths alone (1, 2, 3…) skip a slot under
+    /// fixed-order cycling: with 3 keyboards the cumulative offsets 1, 3, 6 never reach
+    /// offset 2, so the switch bounces between the other two. Single steps first cover
+    /// fixed-order cycling; the escalating tail covers recent-use order and reset.
+    public static func keyboardSwitchSchedule(keyboardCount: Int?, preferredDepth: Int?) -> [Int] {
+        let count = min(max(keyboardCount ?? 4, 2), 5)
+        var schedule = Array(repeating: 1, count: count - 1)
+        if count > 2 { schedule += Array(2...(count - 1)) }
+        if let preferredDepth, (1...(count - 1)).contains(preferredDepth) {
+            schedule.insert(preferredDepth, at: 0)
+        }
+        return schedule
     }
 
     private static func switchToSkydiveKeyboard(
         using session: DeviceSession,
-        bridge: SkydiveKeyboardBridge,
-        maxDepth: Int? = nil
+        bridge: SkydiveKeyboardBridge
     ) async -> Bool {
-        let limit = maxDepth ?? keyboardSwitchMaxDepth()
-        for depth in 1...limit {
+        let stored = UserDefaults.standard.integer(forKey: preferredDepthKey)
+        let schedule = keyboardSwitchSchedule(keyboardCount: installedKeyboardCount(),
+                                              preferredDepth: stored > 0 ? stored : nil)
+        for (attempt, depth) in schedule.enumerated() {
             if Task.isCancelled { return false }
             if bridge.isConnected { return true }
             do {
@@ -261,10 +282,13 @@ public final class CellUseRuntime {
                 return false
             }
             // Allow cold-launching the SkydiveKeyboard extension once the soft keyboard returns.
-            if await bridge.waitUntilConnected(timeout: .milliseconds(1100)) {
+            // Pressing again too early moves away from Skydive just as it finishes loading.
+            if await bridge.waitUntilConnected(timeout: .milliseconds(attempt == 0 ? 1800 : 1400)) {
+                UserDefaults.standard.set(depth, forKey: preferredDepthKey)
                 return true
             }
         }
+        UserDefaults.standard.removeObject(forKey: preferredDepthKey)
         return bridge.isConnected
     }
 

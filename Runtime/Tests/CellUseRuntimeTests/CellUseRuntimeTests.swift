@@ -195,6 +195,36 @@ private final class MockKeyboardPeer: @unchecked Sendable {
     ])
 }
 
+@Test func keyboardSwitchScheduleReachesEveryKeyboardUnderEachCycleOrder() {
+    // Simulate N keyboards with Skydive at every possible offset from the start keyboard.
+    for count in 2...5 {
+        let schedule = CellUseRuntime.keyboardSwitchSchedule(keyboardCount: count, preferredDepth: nil)
+        for target in 1..<count {
+            // Fixed (Settings) order: offsets accumulate around the ring.
+            var position = 0
+            var reachedFixed = false
+            // Recent-use order: depth d selects the d-th most recently used keyboard.
+            var recent = Array(0..<count)
+            var reachedRecent = false
+            // Reset after detach: every attempt starts from the original keyboard.
+            var reachedReset = false
+            for depth in schedule {
+                position = (position + depth) % count
+                if position == target { reachedFixed = true }
+                let chosen = recent.remove(at: depth)
+                recent.insert(chosen, at: 0)
+                if chosen == target { reachedRecent = true }
+                if depth == target { reachedReset = true }
+            }
+            #expect(reachedFixed, "fixed order: \(count) keyboards, target \(target), schedule \(schedule)")
+            #expect(reachedRecent, "recent order: \(count) keyboards, target \(target), schedule \(schedule)")
+            #expect(reachedReset, "reset order: \(count) keyboards, target \(target), schedule \(schedule)")
+        }
+    }
+    #expect(CellUseRuntime.keyboardSwitchSchedule(keyboardCount: 3, preferredDepth: 2).first == 2)
+    #expect(CellUseRuntime.keyboardSwitchSchedule(keyboardCount: 3, preferredDepth: 9) == [1, 1, 2])
+}
+
 @Test @MainActor func keyboardAutoSwitchDetachesVirtualHidBeforeWaitingForExtension() async throws {
     let bridge = SkydiveKeyboardBridge(port: 0)
     defer { bridge.stop() }
