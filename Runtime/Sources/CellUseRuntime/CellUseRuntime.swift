@@ -139,8 +139,11 @@ public final class CellUseRuntime {
 
         // 1. Fast path: Skydive Keyboard extension is already active on 127.0.0.1
         //    (or currently finishing boot right after tapping a text field).
-        if bridge.isConnected || (allowKeyboardSwitch && bridge.hasEverConnected && shouldProbeCustomKeyboard()
-            && await bridge.waitUntilConnected(timeout: .milliseconds(320))) {
+        var ready = bridge.isConnected
+        if !ready && allowKeyboardSwitch && bridge.hasEverConnected && shouldProbeCustomKeyboard() {
+            ready = await bridge.waitUntilConnected(timeout: .milliseconds(320))
+        }
+        if ready {
             do {
                 try await bridge.insertText(text)
                 return
