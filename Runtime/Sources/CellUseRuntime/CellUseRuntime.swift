@@ -137,13 +137,15 @@ public final class CellUseRuntime {
     ) async throws {
         bridge.start()
 
-        // 1. Fast path: Skydive Keyboard extension is already active on 127.0.0.1.
-        if bridge.isConnected {
+        // 1. Fast path: Skydive Keyboard extension is already active on 127.0.0.1
+        //    (or currently finishing boot right after tapping a text field).
+        if bridge.isConnected || (allowKeyboardSwitch && bridge.hasEverConnected && shouldProbeCustomKeyboard()
+            && await bridge.waitUntilConnected(timeout: .milliseconds(320))) {
             do {
                 try await bridge.insertText(text)
                 return
             } catch {
-                // Connection dropped mid-write; fall through to switch/fallback.
+                // Connection dropped or timed out; fall through to switch/fallback.
             }
         }
 
@@ -157,12 +159,16 @@ public final class CellUseRuntime {
                 lastSwitchProbeFailureAt = -.infinity
                 do {
                     try await bridge.insertText(text)
+                    // Detach the on-demand virtual USB keyboard immediately so iOS restores
+                    // the soft keyboard and manual Globe (🌐) switcher right away.
+                    try? await session.command(.releaseAllInput)
                     return
                 } catch {
                     // Fall through to fallback below.
                 }
             } else {
                 lastSwitchProbeFailureAt = ProcessInfo.processInfo.systemUptime
+                try? await session.command(.releaseAllInput)
             }
         }
 
@@ -206,29 +212,45 @@ public final class CellUseRuntime {
         return true
     }
 
+    private static func keyboardSwitchMaxDepth() -> Int {
+        #if canImport(UIKit)
+        if let keyboards = UserDefaults.standard.array(forKey: "AppleKeyboards") as? [String], !keyboards.isEmpty {
+            return min(max(keyboards.count + 1, 6), 10)
+        }
+        #endif
+        return 7
+    }
+
     private static func switchToSkydiveKeyboard(
         using session: DeviceSession,
         bridge: SkydiveKeyboardBridge,
-        maxDepth: Int = 5
+        maxDepth: Int? = nil
     ) async -> Bool {
-        for depth in 1...maxDepth {
+        let limit = maxDepth ?? keyboardSwitchMaxDepth()
+        for depth in 1...limit {
             if Task.isCancelled { return false }
             if bridge.isConnected { return true }
             do {
+                // First Ctrl+Space Down holds Left Control and taps Space cleanly.
                 try await session.command(.key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
-                if depth > 1 {
+                if depth == 1 {
+                    try await Task.sleep(for: .milliseconds(70))
+                } else {
+                    // Wait for iOS Input Switcher HUD to appear while Left Control stays held,
+                    // then pulse Space once per additional MRU slot.
+                    try await Task.sleep(for: .milliseconds(260))
                     for _ in 2...depth {
-                        try await Task.sleep(for: .milliseconds(80))
                         try await session.command(.key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
+                        try await Task.sleep(for: .milliseconds(150))
                     }
                 }
-                try await Task.sleep(for: .milliseconds(60))
                 try await session.command(.key(KeyCommand(key: .space, phase: .release, modifiers: [.control])))
             } catch {
                 try? await session.command(.releaseAllInput)
                 return false
             }
-            if await bridge.waitUntilConnected(timeout: .milliseconds(450)) {
+            // Allow cold-launching the SkydiveKeyboard extension (returns immediately once hello arrives).
+            if await bridge.waitUntilConnected(timeout: .milliseconds(950)) {
                 return true
             }
         }

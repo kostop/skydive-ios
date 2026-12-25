@@ -36,6 +36,7 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
     }
 
     private static let maxLineBytes = 128 * 1024
+    private static let staleConnectionAgeSeconds: Double = 7.5
 
     private let queue = DispatchQueue(label: "skydive.keyboard.bridge.host")
     private let requestedPort: UInt16
@@ -94,9 +95,25 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
 
     public var isConnected: Bool {
         queue.sync {
-            guard let id = activeConnectionID, let state = connections[id] else { return false }
-            return state.fullAccess
+            activeConnectionLocked() != nil
         }
+    }
+
+    private func activeConnectionLocked() -> (UUID, ConnectionState)? {
+        let now = ProcessInfo.processInfo.systemUptime
+        while let id = activeConnectionID {
+            guard let state = connections[id] else {
+                activeConnectionID = connections.first(where: { $0.value.fullAccess })?.key
+                continue
+            }
+            if !state.fullAccess || (now - state.lastSeen) > Self.staleConnectionAgeSeconds {
+                state.connection.cancel()
+                removeConnectionLocked(id)
+                continue
+            }
+            return (id, state)
+        }
+        return nil
     }
 
     public var hasEverConnected: Bool {
@@ -118,7 +135,7 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
                         continuation.resume(returning: false)
                         return
                     }
-                    if let id = self.activeConnectionID, let state = self.connections[id], state.fullAccess {
+                    if self.activeConnectionLocked() != nil {
                         continuation.resume(returning: true)
                         return
                     }
@@ -171,21 +188,27 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
                         continuation.resume(throwing: BridgeError.notConnected)
                         return
                     }
-                    guard let activeID = self.activeConnectionID,
-                          let state = self.connections[activeID],
-                          state.fullAccess else {
+                    guard let (activeID, state) = self.activeConnectionLocked() else {
                         continuation.resume(throwing: BridgeError.notConnected)
                         return
                     }
                     self.pendingAcks[jobID] = continuation
                     state.connection.send(content: wireBytes, completion: .contentProcessed { [weak self] error in
-                        if error != nil {
-                            self?.failAckLocked(jobID, error: BridgeError.notConnected)
+                        guard error != nil, let bridge = self else { return }
+                        bridge.queue.async {
+                            bridge.connections[activeID]?.connection.cancel()
+                            bridge.removeConnectionLocked(activeID)
+                            bridge.failAckLocked(jobID, error: BridgeError.notConnected)
                         }
                     })
                     let ns = max(1, Int(timeout.components.seconds) * 1_000_000_000 + Int(timeout.components.attoseconds / 1_000_000_000))
                     self.queue.asyncAfter(deadline: .now() + .nanoseconds(ns)) { [weak self] in
-                        self?.failAckLocked(jobID, error: BridgeError.timeout)
+                        guard let self, self.pendingAcks[jobID] != nil else { return }
+                        // Drop unresponsive/suspended keyboard peer so switchToSkydiveKeyboard
+                        // does not mistake a zombie socket for an active keyboard.
+                        self.connections[activeID]?.connection.cancel()
+                        self.removeConnectionLocked(activeID)
+                        self.failAckLocked(jobID, error: BridgeError.timeout)
                     }
                 }
             }

@@ -137,26 +137,44 @@ async fn handle_keyboard_intent_with_sink(
     cleanup: &mut InputCleanupState,
     sink: &mut impl KeyboardStateSink,
 ) -> Result<(), PublicFailure> {
-    const MODIFIER_SETTLE_DOWN: Duration = Duration::from_millis(25);
-    const MODIFIER_SETTLE_UP: Duration = Duration::from_millis(20);
-    const SWITCHER_PULSE_UP: Duration = Duration::from_millis(40);
+    const MODIFIER_SETTLE_DOWN: Duration = Duration::from_millis(40);
+    const MODIFIER_SETTLE_UP: Duration = Duration::from_millis(40);
+    const SWITCHER_SPACE_HOLD: Duration = Duration::from_millis(55);
     let previous = cleanup.pressed_keys.clone();
     let mut next = previous.clone();
     match intent {
         KeyboardIntent::Down { usage, modifiers } => {
-            // Repeating Ctrl+Space Down while Ctrl+Space is already held pulses Space
-            // up/down while keeping Left Control held, allowing MRU keyboard cycling on iOS.
-            if usage == 0x2C && modifiers == 0x01 && previous.get(&usage) == Some(&modifiers) {
-                let mut without_space = previous.clone();
-                without_space.remove(&usage);
-                sink.replace(modifier_only_usages(&without_space, modifiers)?)
+            // Ctrl+Space Down taps Space cleanly while leaving Left Control held so
+            // iOS opens the Input Switcher HUD and advances one slot per repeat Down.
+            if usage == 0x2C && modifiers == 0x01 {
+                if previous.get(&usage) == Some(&modifiers) {
+                    let mut without_space = previous.clone();
+                    without_space.remove(&usage);
+                    sink.replace(keyboard_usages(&previous)?)
+                        .await
+                        .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                    tokio::time::sleep(SWITCHER_SPACE_HOLD).await;
+                    sink.replace(modifier_only_usages(&without_space, modifiers)?)
+                        .await
+                        .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                    return Ok(());
+                }
+                if next.insert(usage, modifiers).is_some() {
+                    return Err(invalid_keyboard_transition());
+                }
+                let ctrl_only = modifier_only_usages(&previous, modifiers)?;
+                sink.replace(ctrl_only.clone())
                     .await
                     .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
-                tokio::time::sleep(SWITCHER_PULSE_UP).await;
-                sink.replace(keyboard_usages(&previous)?)
+                tokio::time::sleep(MODIFIER_SETTLE_DOWN).await;
+                sink.replace(keyboard_usages(&next)?)
                     .await
                     .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
-                tokio::time::sleep(INPUT_TAP_HOLD).await;
+                tokio::time::sleep(SWITCHER_SPACE_HOLD).await;
+                sink.replace(ctrl_only)
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                cleanup.pressed_keys = next;
                 return Ok(());
             }
             if next.insert(usage, modifiers).is_some() {
@@ -179,6 +197,14 @@ async fn handle_keyboard_intent_with_sink(
                 return Err(invalid_keyboard_transition());
             }
             next.remove(&usage);
+            if usage == 0x2C && modifiers == 0x01 {
+                tokio::time::sleep(MODIFIER_SETTLE_UP).await;
+                sink.replace(keyboard_usages(&next)?)
+                    .await
+                    .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
+                cleanup.pressed_keys = next;
+                return Ok(());
+            }
             if modifiers != 0 {
                 let mod_only = modifier_only_usages(&next, modifiers)?;
                 sink.replace(mod_only)
@@ -241,8 +267,127 @@ async fn read_probe_frame(
 ) -> Result<crate::png::PngDimensions, PublicFailure> {
     let screenshot = stage(
         SCREENSHOT_TIMEOUT,'''),
+('''    let keyboard_service_id = stage(INPUT_TIMEOUT, input_service_connection_failed(),
+        universal_hid.create_keyboard_service(&KeyboardServiceConfiguration::default())).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;''', '''    // Create the virtual USB HID keyboard lazily on a dedicated connection and
+    // drop it when idle or on ReleaseAllInput so iOS never stays stuck in
+    // external-keyboard mode hiding the on-screen keyboard and Globe switcher.
+    let mut kb_adapter = adapter.clone();
+    let mut kb_handshake = handshake.clone();
+    let mut keyboard_hid: Option<(UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>, u64)> = None;
+    let keyboard_idle = tokio::time::sleep(Duration::from_secs(86400));
+    tokio::pin!(keyboard_idle);
+    let mut keyboard_idle_armed = false;'''),
 ("    let result = 'probe: loop {", """    let mut screen = open_screenshot_service(readiness, adapter, handshake).await?;
     let result = 'probe: loop {"""),
+('''                command = controls.receive() => {
+                    let Some(command) = command else {
+                        break 'probe Err(PublicFailure::new("control_channel_closed",
+                            "png_input", false, "The input channel closed."));
+                    };
+                    // The PNG runtime admits touch, keyboard and cleanup only.
+                    if !png_input_command_allowed(&command) {
+                        break 'probe Err(PublicFailure::new("unsupported_probe_command",
+                            "png_input", false, "This runtime accepts touch, keyboard and cleanup."));
+                    }
+                    if let Err(failure) = handle_control_command(command, None, 0,
+                        &mut universal_hid, keyboard_service_id, &mut indigo_hid,
+                        &mut orientation, &mut cleanup).await {
+                        break 'probe Err(failure);
+                    }
+                }''', '''                _ = &mut keyboard_idle, if keyboard_idle_armed => {
+                    keyboard_idle_armed = false;
+                    if cleanup.pressed_keys.is_empty() {
+                        if let Some((mut kb_client, kb_id)) = keyboard_hid.take() {
+                            let _ = kb_client.cancel_keyboard(kb_id, None).await;
+                            drop(kb_client);
+                        }
+                    }
+                }
+                command = controls.receive() => {
+                    let Some(command) = command else {
+                        break 'probe Err(PublicFailure::new("control_channel_closed",
+                            "png_input", false, "The input channel closed."));
+                    };
+                    // The PNG runtime admits touch, keyboard and cleanup only.
+                    if !png_input_command_allowed(&command) {
+                        break 'probe Err(PublicFailure::new("unsupported_probe_command",
+                            "png_input", false, "This runtime accepts touch, keyboard and cleanup."));
+                    }
+                    match command {
+                        ControlCommand::Keyboard(intent) => {
+                            if keyboard_hid.is_none() {
+                                let mut kb_client = match stage(
+                                    INPUT_TIMEOUT,
+                                    input_service_connection_failed(),
+                                    UniversalHidServiceClient::connect_rsd(&mut kb_adapter, &mut kb_handshake),
+                                ).await {
+                                    Ok(client) => client,
+                                    Err(failure) => break 'probe Err(failure),
+                                };
+                                let kb_id = match stage(
+                                    INPUT_TIMEOUT,
+                                    input_service_connection_failed(),
+                                    kb_client.create_keyboard_service(&KeyboardServiceConfiguration::default()),
+                                ).await {
+                                    Ok(id) => id,
+                                    Err(failure) => break 'probe Err(failure),
+                                };
+                                tokio::time::sleep(Duration::from_millis(320)).await;
+                                keyboard_hid = Some((kb_client, kb_id));
+                            }
+                            let (kb_client, kb_id) = keyboard_hid.as_mut().unwrap();
+                            if let Err(failure) = handle_control_command(
+                                ControlCommand::Keyboard(intent), None, 0,
+                                kb_client, *kb_id, &mut indigo_hid,
+                                &mut orientation, &mut cleanup
+                            ).await {
+                                if let Some((mut kb_client, kb_id)) = keyboard_hid.take() {
+                                    let _ = kb_client.cancel_keyboard(kb_id, None).await;
+                                    cleanup.pressed_keys.clear();
+                                    drop(kb_client);
+                                }
+                                break 'probe Err(failure);
+                            }
+                            if cleanup.pressed_keys.is_empty() {
+                                keyboard_idle.as_mut().reset(
+                                    tokio::time::Instant::now() + Duration::from_millis(2500)
+                                );
+                                keyboard_idle_armed = true;
+                            } else {
+                                keyboard_idle_armed = false;
+                            }
+                        }
+                        ControlCommand::ReleaseAllInput => {
+                            keyboard_idle_armed = false;
+                            if let Some((mut kb_client, kb_id)) = keyboard_hid.take() {
+                                let _ = kb_client.cancel_keyboard(kb_id, None).await;
+                                cleanup.pressed_keys.clear();
+                                drop(kb_client);
+                            }
+                            if let Err(failure) = release_all_inputs_bounded(
+                                &mut cleanup, &mut universal_hid, 0, &mut indigo_hid
+                            ).await {
+                                break 'probe Err(failure);
+                            }
+                        }
+                        other => {
+                            if let Err(failure) = handle_control_command(
+                                other, None, 0,
+                                &mut universal_hid, 0, &mut indigo_hid,
+                                &mut orientation, &mut cleanup
+                            ).await {
+                                break 'probe Err(failure);
+                            }
+                        }
+                    }
+                }'''),
+('    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;', '''    if let Some((mut kb_client, kb_id)) = keyboard_hid.take() {
+        let _ = kb_client.cancel_keyboard(kb_id, None).await;
+        cleanup.pressed_keys.clear();
+        drop(kb_client);
+    }
+    cleanup_inputs(&mut cleanup, &mut universal_hid, 0, &mut indigo_hid).await;'''),
 ('            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;', '''            // Reuse the service between frames. Reconnect if iOS closes it.
             let dimensions = match read_probe_frame(&mut screen, emitter).await {
                 Ok(frame) => frame,

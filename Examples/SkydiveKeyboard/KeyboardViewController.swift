@@ -148,7 +148,7 @@ private final class KeyboardLoopbackClient: @unchecked Sendable {
 
     private func startKeepalive(cid: UUID) {
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(4), repeating: .seconds(4))
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
         timer.setEventHandler { [weak self] in
             guard let self, self.connectionID == cid, let current = self.connection, self.active else { return }
             guard let data = self.encodeLine(["type": "ping", "id": self.instanceID]) else { return }
@@ -244,6 +244,11 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        client?.stop()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
         client?.stop()
     }
 
