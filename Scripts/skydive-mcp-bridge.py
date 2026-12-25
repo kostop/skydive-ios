@@ -48,19 +48,24 @@ def _default_token_file() -> pathlib.Path:
     return base / "skydive-mcp" / "token"
 
 
-def resolve_token(cli_token: str, cli_token_file: str) -> str:
+def resolve_token(cli_token: str, cli_token_file: str, cli_password: str = "") -> str:
+    if cli_password.strip():
+        return cli_password.strip()
     if cli_token.strip():
         return cli_token.strip()
-    env_tok = os.environ.get("SKYDIVE_MCP_TOKEN", "").strip()
-    if env_tok:
-        return env_tok
+    for env_key in ("SKYDIVE_MCP_PASSWORD", "SKYDIVE_MCP_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
     cand_paths = []
     if cli_token_file.strip():
         cand_paths.append(pathlib.Path(cli_token_file.strip()).expanduser())
     env_file = os.environ.get("SKYDIVE_MCP_TOKEN_FILE", "").strip()
     if env_file:
         cand_paths.append(pathlib.Path(env_file).expanduser())
-    cand_paths.append(_default_token_file())
+    default_tok = _default_token_file()
+    cand_paths.append(default_tok.with_name("skydive-mcp.password"))
+    cand_paths.append(default_tok)
     for p in cand_paths:
         try:
             if p.is_file():
@@ -112,9 +117,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Disable automatic USB wake/launch of Skydive when port 47892 is asleep.",
     )
     p.add_argument(
+        "--password",
+        default="",
+        help="Optional custom MCP password set in Skydive -> Settings -> MCP Server (or $SKYDIVE_MCP_PASSWORD). Not required for default USB loopback mode.",
+    )
+    p.add_argument(
         "--token",
         default="",
-        help="Bearer token from Skydive -> Settings -> MCP Server (prefer $SKYDIVE_MCP_TOKEN or --token-file).",
+        help="Legacy alias for --password / Bearer token (or $SKYDIVE_MCP_TOKEN).",
     )
     p.add_argument(
         "--token-file",
@@ -146,16 +156,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _http_post_url(url: str, token: str, payload: bytes, timeout: float) -> tuple[int, bytes]:
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json",
+        "User-Agent": "skydive-mcp-bridge/2",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-Skydive-Password"] = token
     req = urllib.request.Request(
         url,
         data=payload,
         method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json; charset=utf-8",
-            "Accept": "application/json",
-            "User-Agent": "skydive-mcp-bridge/2",
-        },
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -270,10 +283,15 @@ async def _raw_usb_post(target: Any, port: int, token: str, payload: bytes, time
     sock = await target.connect(port)
     sock.settimeout(timeout)
     try:
+        auth_headers = (
+            f"Authorization: Bearer {token}\r\nX-Skydive-Password: {token}\r\n"
+            if token
+            else ""
+        )
         req = (
             f"POST /mcp HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{port}\r\n"
-            f"Authorization: Bearer {token}\r\n"
+            f"{auth_headers}"
             f"Content-Type: application/json; charset=utf-8\r\n"
             f"Accept: application/json\r\n"
             f"Content-Length: {len(payload)}\r\n"
@@ -454,18 +472,18 @@ async def _dispatch_request(
 
 
 async def _run_doctor(args: argparse.Namespace) -> int:
-    token = resolve_token(args.token, args.token_file)
-    token_source = "missing"
-    if args.token.strip():
+    token = resolve_token(args.token, args.token_file, args.password)
+    token_source = "none (USB direct)"
+    if args.password.strip() or args.token.strip():
         token_source = "cli"
-    elif os.environ.get("SKYDIVE_MCP_TOKEN", "").strip():
+    elif os.environ.get("SKYDIVE_MCP_PASSWORD", "").strip() or os.environ.get("SKYDIVE_MCP_TOKEN", "").strip():
         token_source = "env"
     elif token:
         token_source = "file"
 
     fallback_url = args.url.strip() or os.environ.get("SKYDIVE_MCP_URL", "").strip()
     report: dict[str, Any] = {
-        "token": token_source,
+        "auth": token_source,
         "usb_connected": False,
         "usb_port": args.port,
         "usb_port_listening": False,
@@ -488,7 +506,7 @@ async def _run_doctor(args: argparse.Namespace) -> int:
     except Exception as exc:
         report["usb_error"] = str(exc)
 
-    if token and (report["usb_port_listening"] or (report["usb_connected"] and args.wake) or fallback_url):
+    if report["usb_port_listening"] or (report["usb_connected"] and args.wake) or fallback_url:
         probe_payload = json.dumps(
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "skydive_status", "arguments": {}}}
         ).encode("utf-8")
@@ -527,7 +545,7 @@ async def _run_doctor(args: argparse.Namespace) -> int:
             report["probe_error"] = str(exc)
 
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    return 0 if (report["token"] != "missing" and (report["usb_connected"] or report["url_configured"])) else 1
+    return 0 if (report["usb_connected"] or report["url_configured"]) else 1
 
 
 def _rpc_error(req_id: Any, code: int, message: str) -> bytes:
@@ -561,16 +579,14 @@ def main() -> None:
         if args.doctor:
             raise SystemExit(loop.run_until_complete(_run_doctor(args)))
 
-        token = resolve_token(args.token, args.token_file)
-        if not token:
-            raise SystemExit(
-                "Missing Bearer token: set SKYDIVE_MCP_TOKEN, pass --token/--token-file, "
-                f"or save it to {_default_token_file()}."
-            )
-
+        token = resolve_token(args.token, args.token_file, args.password)
         fallback_url = args.url.strip() or os.environ.get("SKYDIVE_MCP_URL", "").strip()
         if args.url.strip():
             mode = "url"
+            if not token:
+                raise SystemExit(
+                    "LAN / --url mode requires your MCP password: pass --password or set SKYDIVE_MCP_PASSWORD."
+                )
         elif args.usb:
             mode = "usb"
         else:
@@ -624,7 +640,15 @@ def main() -> None:
                 continue
 
             if status == 401:
-                stdout.write(_rpc_error(req_id, -32001, "Unauthorized: check SKYDIVE_MCP_TOKEN.") + b"\n")
+                stdout.write(
+                    _rpc_error(
+                        req_id,
+                        -32001,
+                        "Unauthorized: set your MCP password with --password / SKYDIVE_MCP_PASSWORD, "
+                        "or turn off 'Require password on USB' in Skydive Settings.",
+                    )
+                    + b"\n"
+                )
                 stdout.flush()
                 continue
 

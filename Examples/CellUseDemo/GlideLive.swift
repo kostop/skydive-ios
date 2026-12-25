@@ -1103,6 +1103,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             var receipt: [String:Any] = ["command_id":id,"status":"succeeded"]
             do {
                 let current = transition
+                if QuickLaunch.reserved(body), launch == nil {
+                    throw GlideError("Unknown app alias. Press Home and use Spotlight instead.")
+                }
                 guard streaming, leftApp == model.backgrounded,
                       launch != nil || GlideCursor.permitsCommand(body, outsideApp:leftApp) else { throw GlideError("Screen control paused.") }
                 guard feedback.accepts(arrival:arrival,kind:kind) else {
@@ -1190,23 +1193,32 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     issue = .deliveryFailed
                     guard opened || path.needsVerification else { throw GlideError("Use visual navigation.") }
                     // A timed-out request may still have foregrounded the app.
-                    // Keep the navigation fence until a post-launch image is sent.
-                    if opened { inputs += 1 }
-                    else {
+                    // Keep the navigation fence only when the launch succeeded or is unconfirmed.
+                    if opened {
+                        inputs += 1
+                        navigated = true
+                        lastAction = Date()
+                        shareAfter = lastAction.addingTimeInterval(0.35)
+                        frameTime = .distantPast
+                    } else {
                         unconfirmed = true
                         failedInputs += 1
                         receipt["status"] = "failed"
                         receipt["code"] = "execution_failed"
+                        if path.needsVerification {
+                            navigated = true
+                            lastAction = Date()
+                            shareAfter = lastAction.addingTimeInterval(0.35)
+                            frameTime = .distantPast
+                        }
                     }
-                    navigated = true
-                    lastAction = Date()
-                    shareAfter = lastAction.addingTimeInterval(0.35)
-                    frameTime = .distantPast
                 } else if GlideCursor.requestsHome(body) {
                     issue = .inputUnavailable
+                    // Allow Home immediately when leaving Skydive's own foreground screen
+                    // even if an app launch just failed and no new frame arrived yet.
+                    let frameFresh = !leftApp || (frameTime > lastAction && Date().timeIntervalSince(frameTime) < 1.5)
                     guard let device, model.session?.id == device.id, model.inputReady,
-                          frameTime > lastAction,
-                          Date().timeIntervalSince(frameTime) < 1.5, model.latestFrame.map(valid) == true
+                          frameFresh, model.latestFrame.map(valid) == true
                     else { throw GlideError("Home unavailable.") }
                     issue = .deliveryFailed
                     try await device.command(.buttonTap(.home))

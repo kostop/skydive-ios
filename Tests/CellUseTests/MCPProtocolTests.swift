@@ -32,6 +32,19 @@ import Testing
     #expect(!MCPAuth.matches(authorizationHeader: "Basic tok_abc123", expectedToken: "tok_abc123"))
     #expect(!MCPAuth.matches(authorizationHeader: nil, expectedToken: "tok_abc123"))
     #expect(!MCPAuth.matches(authorizationHeader: "Bearer ", expectedToken: ""))
+
+    // Password header, Basic auth, and optional loopback passwordless USB mode
+    let pwReq = MCPHTTPRequest(method: "POST", path: "/mcp", headers: ["x-skydive-password": "my-pass-123"], body: Data())
+    #expect(MCPAuth.matches(request: pwReq, expectedSecret: "my-pass-123", requireAuth: true))
+    #expect(!MCPAuth.matches(request: pwReq, expectedSecret: "wrong-pass", requireAuth: true))
+
+    let basicToken = Data("skydive:my-pass-123".utf8).base64EncodedString()
+    let basicReq = MCPHTTPRequest(method: "POST", path: "/mcp", headers: ["authorization": "Basic \(basicToken)"], body: Data())
+    #expect(MCPAuth.matches(request: basicReq, expectedSecret: "my-pass-123", requireAuth: true))
+
+    let bareReq = MCPHTTPRequest(method: "POST", path: "/mcp", headers: [:], body: Data())
+    #expect(MCPAuth.matches(request: bareReq, expectedSecret: "my-pass-123", requireAuth: false))
+    #expect(!MCPAuth.matches(request: bareReq, expectedSecret: "my-pass-123", requireAuth: true))
 }
 
 @Test func mcpRouterHandlesHealthzAuthInitializeListAndToolCalls() async throws {

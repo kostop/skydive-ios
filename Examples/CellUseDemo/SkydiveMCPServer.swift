@@ -249,7 +249,7 @@ private enum MCPTokenStore {
         return token
     }
 
-    private static func save(_ token: String) {
+    static func save(_ token: String) {
         let deleteQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -282,6 +282,7 @@ private enum MCPTokenStore {
 final class SkydiveMCPServer {
     private static let enabledKey = "skydive.mcp.enabled"
     private static let allowLANKey = "skydive.mcp.allowLAN"
+    private static let requireUSBAuthKey = "skydive.mcp.requireUSBAuth"
     private static let portKey = "skydive.mcp.port"
 
     var enabled: Bool {
@@ -296,6 +297,18 @@ final class SkydiveMCPServer {
             UserDefaults.standard.set(allowLAN, forKey: Self.allowLANKey)
             if enabled { applySettings() }
         }
+    }
+
+    /// When false (default), physical USB loopback (127.0.0.1) works directly like WDA
+    /// without copying a Bearer token. LAN/Wi-Fi (`allowLAN == true`) ALWAYS requires the password.
+    var requireUSBAuth: Bool {
+        didSet {
+            UserDefaults.standard.set(requireUSBAuth, forKey: Self.requireUSBAuthKey)
+        }
+    }
+
+    var effectiveAuthRequired: Bool {
+        allowLAN || requireUSBAuth
     }
 
     var port: UInt16 {
@@ -328,6 +341,7 @@ final class SkydiveMCPServer {
             self.enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
         }
         self.allowLAN = UserDefaults.standard.bool(forKey: Self.allowLANKey)
+        self.requireUSBAuth = UserDefaults.standard.bool(forKey: Self.requireUSBAuthKey)
         let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
         self.port = (1024...65535).contains(savedPort) ? UInt16(savedPort) : MCPProtocol.defaultPort
         self.token = MCPTokenStore.loadOrCreate()
@@ -371,6 +385,15 @@ final class SkydiveMCPServer {
         token = MCPTokenStore.rotate()
     }
 
+    @discardableResult
+    func setPassword(_ newPassword: String) -> Bool {
+        let trimmed = newPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        MCPTokenStore.save(trimmed)
+        token = trimmed
+        return true
+    }
+
     func applySettings() {
         guard enabled else {
             transport?.stop()
@@ -411,14 +434,13 @@ final class SkydiveMCPServer {
     }
 
     func clientConfigJSON() -> String {
+        var entry: [String: Any] = ["url": endpointURL]
+        if effectiveAuthRequired {
+            entry["headers"] = ["Authorization": "Bearer \(token)"]
+        }
         let config: [String: Any] = [
             "mcpServers": [
-                "skydive": [
-                    "url": endpointURL,
-                    "headers": [
-                        "Authorization": "Bearer \(token)",
-                    ],
-                ],
+                "skydive": entry,
             ],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys]),
@@ -457,10 +479,12 @@ final class SkydiveMCPServer {
     private func handleHTTP(_ request: MCPHTTPRequest) async -> MCPHTTPResponse {
         requestCount += 1
         let expected = token
+        let requireAuth = effectiveAuthRequired
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.30.0"
         return await MCPRouter.handleHTTP(
             request,
             expectedToken: expected,
+            requireAuth: requireAuth,
             sessionID: sessionID,
             serverVersion: version,
             callTool: { [weak self] name, args in
@@ -547,6 +571,8 @@ final class SkydiveMCPServer {
             "keyboardBridgeConnected": SkydiveKeyboardBridge.shared.isConnected,
             "mcpEndpoint": endpointURL,
             "mcpAllowLAN": allowLAN,
+            "mcpAuthRequired": effectiveAuthRequired,
+            "mcpRequireUSBAuth": requireUSBAuth,
             "message": live.message,
             "latestNote": live.note?.text ?? "",
             "latestNoteKind": live.note?.kind.rawValue ?? "",
@@ -762,6 +788,16 @@ final class SkydiveMCPServer {
             } catch {
                 meter.cancel()
                 throw GlideError("Could not connect to iPhone control (ensure LocalDevVPN is connected and iPhone is unlocked).")
+            }
+            // Wait briefly for the HID touch/input channel to report ready so OpenAI never
+            // receives a live session whose first taps/launches all fail with inputUnavailable.
+            let inputDeadline = ProcessInfo.processInfo.systemUptime + 4.0
+            while !model.inputReady && ProcessInfo.processInfo.systemUptime < inputDeadline {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard model.inputReady else {
+                meter.cancel()
+                throw GlideError("iPhone touch/HID channel is not ready (ensure LocalDevVPN is connected and iPhone is unlocked).")
             }
             live.start(model, account, meter: meter, tappedAt: tap, muteMic: muteMic, initialPrompt: initialPrompt)
         }

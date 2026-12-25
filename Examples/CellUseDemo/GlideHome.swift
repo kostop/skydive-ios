@@ -799,12 +799,13 @@ private struct SkydiveMCPSettings: View {
     @Bindable var mcp: SkydiveMCPServer
     @State private var copiedNotice = ""
     @State private var portText = ""
+    @State private var passwordInput = ""
     @State private var confirmRotate = false
 
     var body: some View {
         Form {
             Section {
-                Text("Safety notice: Any MCP client with the Bearer token on the reachable network can send prompts to control this iPhone, read replies, and capture screen frames. Keep Loopback Only (USB) enabled unless you trust your Wi-Fi / Tailscale network.")
+                Text("Safety notice: Any authorized MCP client on the reachable network can send prompts to control this iPhone, read replies, and capture screen frames. Keep Loopback Only (USB) enabled unless you trust your Wi-Fi / Tailscale network.")
                     .font(.caption).foregroundStyle(.orange)
             }
             Section("Server") {
@@ -835,14 +836,29 @@ private struct SkydiveMCPSettings: View {
                     LabeledContent("Active prompt",value:mcp.activePromptSummary)
                 }
             }
-            Section("Authentication (Keychain Bearer Token)") {
-                LabeledContent("Token",value:mcp.maskedToken).font(.footnote.monospaced())
+            Section {
+                Toggle("Require password on USB (127.0.0.1)",isOn:$mcp.requireUSBAuth)
+                HStack {
+                    SecureField("Set custom password",text:$passwordInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Save") {
+                        if mcp.setPassword(passwordInput) {
+                            passwordInput = ""
+                            copiedNotice = "MCP password updated in Keychain."
+                        } else {
+                            copiedNotice = "Enter a non-empty password first."
+                        }
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                }
+                LabeledContent("Saved secret",value:mcp.maskedToken).font(.footnote.monospaced())
                 Button {
                     UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier:mcp.token]],
                         options:[.localOnly:true,.expirationDate:Date().addingTimeInterval(120)])
-                    copiedNotice = "Copied Bearer token (expires from clipboard in 2 min)."
+                    copiedNotice = "Copied password/token (expires from clipboard in 2 min)."
                 } label: {
-                    Label("Copy Bearer token",systemImage:"key")
+                    Label("Copy password / token",systemImage:"key")
                 }
                 Button {
                     UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier:mcp.clientConfigJSON()]],
@@ -851,10 +867,14 @@ private struct SkydiveMCPSettings: View {
                 } label: {
                     Label("Copy MCP client config JSON",systemImage:"doc.on.doc")
                 }
-                Button("Rotate Bearer token",role:.destructive) { confirmRotate = true }
+                Button("Generate random password",role:.destructive) { confirmRotate = true }
                 if !copiedNotice.isEmpty {
                     Text(copiedNotice).font(.caption).foregroundStyle(.secondary)
                 }
+            } header: {
+                Text("Authentication (USB Direct / Password)")
+            } footer: {
+                Text("Off = WDA-style plug-and-play over paired USB cable (127.0.0.1 only). Turn on to require your password over USB; LAN / Wi-Fi mode always requires your password.")
             }
             Section("Available MCP Tools") {
                 Text("skydive_set_switch · Turn Skydive live switch ON / OFF directly")

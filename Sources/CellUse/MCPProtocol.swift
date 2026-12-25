@@ -147,6 +147,17 @@ public struct MCPHTTPResponse: Sendable, Equatable {
 }
 
 public enum MCPAuth {
+    private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard !b.isEmpty, a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<b.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
     /// Constant-time comparison of `Authorization: Bearer <token>`.
     public static func matches(authorizationHeader: String?, expectedToken: String) -> Bool {
         guard !expectedToken.isEmpty, let header = authorizationHeader else { return false }
@@ -154,14 +165,34 @@ public enum MCPAuth {
         guard parts.count == 2, parts[0].caseInsensitiveCompare("Bearer") == .orderedSame else {
             return false
         }
-        let provided = Array(String(parts[1]).trimmingCharacters(in: .whitespaces).utf8)
-        let expected = Array(expectedToken.utf8)
-        guard provided.count == expected.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<expected.count {
-            diff |= provided[i] ^ expected[i]
+        return constantTimeEquals(String(parts[1]).trimmingCharacters(in: .whitespaces), expectedToken)
+    }
+
+    /// Authenticates an HTTP request via Bearer token, `X-Skydive-Password`, or HTTP Basic password.
+    /// When `requireAuth` is false (loopback-only USB mode with password disabled), requests are allowed directly.
+    public static func matches(request: MCPHTTPRequest, expectedSecret: String, requireAuth: Bool) -> Bool {
+        if !requireAuth { return true }
+        guard !expectedSecret.isEmpty else { return false }
+        if matches(authorizationHeader: request.header("authorization"), expectedToken: expectedSecret) {
+            return true
         }
-        return diff == 0
+        if let pwHeader = request.header("x-skydive-password"),
+           constantTimeEquals(pwHeader.trimmingCharacters(in: .whitespaces), expectedSecret) {
+            return true
+        }
+        if let auth = request.header("authorization") {
+            let parts = auth.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            if parts.count == 2,
+               parts[0].caseInsensitiveCompare("Basic") == .orderedSame,
+               let decoded = Data(base64Encoded: String(parts[1]).trimmingCharacters(in: .whitespaces)),
+               let raw = String(data: decoded, encoding: .utf8) {
+                let candidate = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).last.map(String.init) ?? raw
+                if constantTimeEquals(candidate, expectedSecret) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 }
 
@@ -431,6 +462,7 @@ public enum MCPRouter {
     public static func handleHTTP(
         _ request: MCPHTTPRequest,
         expectedToken: String,
+        requireAuth: Bool = true,
         sessionID: String,
         serverVersion: String = "0.30.0",
         callTool: @Sendable (String, MCPArguments) async -> MCPToolResult
@@ -446,9 +478,9 @@ public enum MCPRouter {
             return MCPHTTPResponse.json(["error": "not_found"], status: 404, reason: "Not Found")
         }
 
-        guard MCPAuth.matches(authorizationHeader: request.header("authorization"), expectedToken: expectedToken) else {
+        guard MCPAuth.matches(request: request, expectedSecret: expectedToken, requireAuth: requireAuth) else {
             return MCPHTTPResponse.json(
-                ["error": "unauthorized", "message": "Missing or invalid Bearer token."],
+                ["error": "unauthorized", "message": "Missing or invalid MCP password / Bearer token."],
                 status: 401,
                 reason: "Unauthorized",
                 extraHeaders: ["WWW-Authenticate": "Bearer realm=\"skydive-mcp\""]
