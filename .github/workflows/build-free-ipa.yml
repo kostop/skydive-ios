@@ -1,6 +1,9 @@
 name: Build free-account unsigned IPA
 
 on:
+  push:
+    tags:
+      - "free-build-*"
   workflow_dispatch:
     inputs:
       bundle_id:
@@ -89,12 +92,16 @@ jobs:
           if-no-files-found: error
 
       - name: Publish IPA as a GitHub Release
-        if: ${{ inputs.publish_release }}
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
         env:
           GH_TOKEN: ${{ github.token }}
           BUNDLE_ID: ${{ inputs.bundle_id || 'com.example.skydive' }}
         run: |
-          tag="free-build-${{ github.run_number }}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="free-build-${{ github.run_number }}"
+          fi
           cat > release-notes.md <<EOF
           Unsigned free-account Skydive IPA built from this repository (\`${{ github.sha }}\`)
           with \`CFBundleIdentifier=${BUNDLE_ID}\` and external \`LocalDevVPN\` tunnel support.
