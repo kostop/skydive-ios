@@ -569,8 +569,13 @@ final class SkydiveMCPServer {
         guard let model, let account, let live else {
             return .text("Skydive controllers not attached yet.", isError: true)
         }
-        let payload: [String: Any] = [
+        let keyboard = SkydiveKeyboardBridge.shared.diagnostics()
+        let appleKeyboards = CellUseRuntime.appleKeyboardsInfo()
+        var payload: [String: Any] = [
             "signedIn": account.signedIn,
+            "lastUsageError": account.lastUsageError,
+            "lastConnectionError": account.lastConnectionError,
+            "lastFailureDetail": live.lastFailureDetail,
             "phoneReady": model.phoneReady,
             "inputReady": model.inputReady,
             "backgrounded": model.backgrounded,
@@ -582,7 +587,16 @@ final class SkydiveMCPServer {
             "micMuted": live.micMuted,
             "inputs": live.inputs,
             "failedInputs": live.failedInputs,
-            "keyboardBridgeConnected": SkydiveKeyboardBridge.shared.isConnected,
+            "keyboardBridgeConnected": keyboard.isConnected,
+            "keyboardDiagnostics": [
+                "connected": keyboard.isConnected,
+                "hasEverConnected": keyboard.hasEverConnected,
+                "boundPort": keyboard.boundPort,
+                "lastSwitchOutcome": keyboard.lastSwitchOutcome,
+                "appleKeyboardsCount": appleKeyboards.count,
+                "appleKeyboardsStatus": appleKeyboards.status,
+                "appleKeyboardsMatched": appleKeyboards.status == "found",
+            ] as [String: Any],
             "mcpEndpoint": endpointURL,
             "mcpAllowLAN": allowLAN,
             "mcpAuthRequired": effectiveAuthRequired,
@@ -595,6 +609,7 @@ final class SkydiveMCPServer {
             "idleRemainingSeconds": live.idleRemainingSeconds.map { Int($0.rounded()) } ?? -1,
             "lastActivitySource": live.lastActivitySource,
         ]
+        if let status = account.lastHTTPStatus { payload["lastHTTPStatus"] = status }
         return jsonToolResult(payload)
     }
 
@@ -742,11 +757,11 @@ final class SkydiveMCPServer {
                 let idleFor = now - max(live.lastActivityAt, startUptime)
                 let actionsDone = live.inputs - startInputs
                 // Settle quickly once a substantive reply arrived and no more actions occur.
-                if let firstReplyAt, (now - firstReplyAt) >= 2.0, idleFor >= 2.0 {
+                if let firstReplyAt, (now - firstReplyAt) >= 2.0, idleFor >= 2.0, !live.actionInFlight {
                     break
                 }
-                // If actions ran and the device has been quiet for 12s, return cleanly.
-                if actionsDone > 0 && idleFor >= 12.0 {
+                // If actions ran and the device has been quiet for 12s (with no action/switch running), return cleanly.
+                if actionsDone > 0 && idleFor >= 12.0 && !live.actionInFlight {
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(250))

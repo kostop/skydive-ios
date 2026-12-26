@@ -138,7 +138,9 @@ async fn handle_keyboard_intent_with_sink(
 ) -> Result<(), PublicFailure> {
     const MODIFIER_SETTLE_DOWN: Duration = Duration::from_millis(40);
     const MODIFIER_SETTLE_UP: Duration = Duration::from_millis(40);
+    const SWITCHER_HUD_OPEN_WAIT: Duration = Duration::from_millis(260);
     const SWITCHER_SPACE_HOLD: Duration = Duration::from_millis(55);
+    const SWITCHER_RELEASE_SETTLE: Duration = Duration::from_millis(90);
     let previous = cleanup.pressed_keys.clone();
     let mut next = previous.clone();
     match intent {
@@ -149,6 +151,9 @@ async fn handle_keyboard_intent_with_sink(
                 if previous.get(&usage) == Some(&modifiers) {
                     let mut without_space = previous.clone();
                     without_space.remove(&usage);
+                    // Commands may already be queued behind lazy HID attach. Time the
+                    // HUD from the actual HID reports, not from enqueueing the commands.
+                    tokio::time::sleep(SWITCHER_HUD_OPEN_WAIT).await;
                     sink.replace(keyboard_usages(&previous)?)
                         .await
                         .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
@@ -197,7 +202,7 @@ async fn handle_keyboard_intent_with_sink(
             }
             next.remove(&usage);
             if usage == 0x2C && modifiers == 0x01 {
-                tokio::time::sleep(MODIFIER_SETTLE_UP).await;
+                tokio::time::sleep(SWITCHER_RELEASE_SETTLE).await;
                 sink.replace(keyboard_usages(&next)?)
                     .await
                     .map_err(|error| classify_hid_error(error, "keyboard_input"))?;
@@ -347,8 +352,11 @@ async fn handle_keyboard_intent_with_sink(
                             }
                         }
                         ControlCommand::ReleaseAllInput => {
+                            const RELEASE_ALL_SETTLE: Duration = Duration::from_millis(60);
                             keyboard_idle_armed = false;
                             if let Some((mut kb_client, kb_id)) = keyboard_hid.take() {
+                                // Give iOS time to process the last release report before detaching.
+                                tokio::time::sleep(RELEASE_ALL_SETTLE).await;
                                 let _ = kb_client.cancel_keyboard(kb_id, None).await;
                                 cleanup.pressed_keys.clear();
                                 drop(kb_client);

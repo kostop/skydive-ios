@@ -564,7 +564,7 @@ private struct RunDetails: View {
     var body: some View {
         NavigationStack {
             List {
-                if account.signedIn {
+                if account.signedIn || !account.lastUsageError.isEmpty {
                     Section("Account usage") {
                         if let usage {
                             ForEach(usage.windows.indices,id:\.self) { i in
@@ -577,7 +577,14 @@ private struct RunDetails: View {
                                 }
                             }
                         } else if loading { ProgressView() }
-                        else { Text("Account limits unavailable. Pull down to retry.") }
+                        else {
+                            VStack(alignment:.leading,spacing:5) {
+                                Text("Account limits unavailable. Pull down to retry.")
+                                if !account.lastUsageError.isEmpty {
+                                    Text(account.lastUsageError).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                     }
                 }
                 if history.indices.contains(selected) {
@@ -657,6 +664,10 @@ private struct RunDetails: View {
                     }
                     Section("Session") {
                         LabeledContent("End reason",value:run.end?.rawValue ?? "Incomplete report")
+                        if let status = run.httpStatus { LabeledContent("HTTP status",value:String(status)) }
+                        if let detail = run.failureDetail, !detail.isEmpty {
+                            LabeledContent("Failure detail",value:detail)
+                        }
                         if let code = run.serviceCode {
                             LabeledContent("Service error",value:code)
                             if let matched = run.errorReferencesLastReply {
@@ -692,7 +703,7 @@ private struct RunDetails: View {
                             }
                         if failed { Text("Couldn’t delete the report.") }
                     } footer: {
-                        Text("The last 20 runs stay on this iPhone. Reports contain timing and action categories, never screenshots, audio, typed text or replies.")
+                        Text("The last 20 runs stay on this iPhone. Reports contain timing, action categories, and sanitized connection errors, never screenshots, audio, typed text or replies.")
                     }
                 } else {
                     Text("No report yet. Your next live session will save a report here.")
@@ -739,17 +750,35 @@ private struct RunEventRow: View {
 }
 
 private struct SkydiveKeyboardSetup: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var sample = ""
-    @State private var connected = false
     @State private var status = ""
+    @State private var bridgeDiagnostics: SkydiveKeyboardBridge.Diagnostics?
+    @State private var appleKeyboards: (count: Int, status: String)?
 
     var body: some View {
+        let connected = bridgeDiagnostics?.isConnected == true
         Form {
             Section("Status") {
                 HStack {
                     Image(systemName: connected ? "checkmark.circle.fill" : "circle.dashed")
                         .foregroundStyle(connected ? .green : .secondary)
                     Text(connected ? "Skydive Keyboard connected (127.0.0.1)" : "Waiting for Skydive Keyboard")
+                }
+                if let bridgeDiagnostics {
+                    LabeledContent("Listener port",value:bridgeDiagnostics.boundPort == 0 ? "Not bound" : String(bridgeDiagnostics.boundPort))
+                        .font(.caption)
+                    LabeledContent("Last switch",value:bridgeDiagnostics.lastSwitchOutcome.isEmpty ? "Not attempted" : bridgeDiagnostics.lastSwitchOutcome)
+                        .font(.caption)
+                }
+                if let appleKeyboards {
+                    let kbSummary: String = switch appleKeyboards.status {
+                    case "found": "\(appleKeyboards.count) · Skydive found"
+                    case "not_found": "\(appleKeyboards.count) · Skydive not found"
+                    default: "Unknown (not reported by iOS)"
+                    }
+                    LabeledContent("iOS keyboards",value:kbSummary)
+                        .font(.caption)
                 }
                 if !status.isEmpty {
                     Text(status).font(.caption).foregroundStyle(.secondary)
@@ -784,10 +813,13 @@ private struct SkydiveKeyboardSetup: View {
             }
         }
         .navigationTitle("Skydive Keyboard")
-        .task {
+        .task(id:scenePhase) {
+            guard scenePhase == .active else { return }
             SkydiveKeyboardBridge.shared.start()
+            appleKeyboards = CellUseRuntime.appleKeyboardsInfo()
             while !Task.isCancelled {
-                connected = SkydiveKeyboardBridge.shared.isConnected
+                let snapshot = SkydiveKeyboardBridge.shared.diagnostics()
+                if bridgeDiagnostics != snapshot { bridgeDiagnostics = snapshot }
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }

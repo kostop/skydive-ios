@@ -12,6 +12,13 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
     public static let defaultPort: UInt16 = 47891
     public static let shared = SkydiveKeyboardBridge(port: defaultPort)
 
+    public struct Diagnostics: Sendable, Equatable {
+        public let isConnected: Bool
+        public let hasEverConnected: Bool
+        public let boundPort: UInt16
+        public let lastSwitchOutcome: String
+    }
+
     public enum BridgeError: Error, Equatable, Sendable {
         case notConnected
         case timeout
@@ -43,11 +50,13 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
 
     private var listener: NWListener?
     private var listenerID = UUID()
+    private var listenerStartedAt: Double = -.infinity
     private var actualPort: UInt16 = 0
     private var sessionActive = false
     private var connections: [UUID: ConnectionState] = [:]
     private var activeConnectionID: UUID?
     private var everConnected = false
+    private var lastSwitchOutcome = "none"
     private var lastCommandTimestamp: Double = 0
     private var pendingAcks: [String: CheckedContinuation<Void, Error>] = [:]
     private var readyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
@@ -81,16 +90,38 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
         }
     }
 
+    /// Replaces a potentially stale listener unless a keyboard peer is already active.
+    public func rebindIfNeeded() {
+        queue.async { [weak self] in
+            self?.rebindIfNeededLocked()
+        }
+    }
+
     public func setSessionActive(_ active: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
             self.sessionActive = active
-            if active && self.listener == nil {
-                self.startLocked()
-            }
+            if active && self.listener == nil { self.startLocked() }
             for state in self.connections.values {
                 self.sendWelcomeLocked(on: state.connection)
             }
+        }
+    }
+
+    public func recordSwitchOutcome(_ outcome: String) {
+        queue.async { [weak self] in
+            self?.lastSwitchOutcome = outcome
+        }
+    }
+
+    public func diagnostics() -> Diagnostics {
+        queue.sync {
+            Diagnostics(
+                isConnected: activeConnectionLocked() != nil,
+                hasEverConnected: everConnected,
+                boundPort: actualPort,
+                lastSwitchOutcome: lastSwitchOutcome
+            )
         }
     }
 
@@ -241,38 +272,57 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
         let lid = UUID()
         self.listener = newListener
         self.listenerID = lid
+        self.listenerStartedAt = ProcessInfo.processInfo.systemUptime
 
         newListener.stateUpdateHandler = { [weak self] state in
             guard let self, self.listenerID == lid else { return }
             switch state {
             case .ready:
                 self.actualPort = self.listener?.port?.rawValue ?? self.requestedPort
-            case .failed:
-                self.listener?.cancel()
-                self.listener = nil
-                self.actualPort = 0
+            case .waiting, .failed:
+                self.cancelListenerLocked()
+                let retryID = self.listenerID
                 // Retry binding shortly if the OS briefly reclaimed sockets after backgrounding.
                 self.queue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
-                    self?.startLocked()
+                    guard let self, self.listenerID == retryID else { return }
+                    self.startLocked()
                 }
             case .cancelled:
-                self.listener = nil
-                self.actualPort = 0
+                self.cancelListenerLocked()
             default:
                 break
             }
         }
 
         newListener.newConnectionHandler = { [weak self] conn in
-            self?.acceptConnectionLocked(conn)
+            guard let self, self.listenerID == lid else {
+                conn.cancel()
+                return
+            }
+            self.acceptConnectionLocked(conn)
         }
         newListener.start(queue: queue)
     }
 
-    private func stopLocked() {
+    private func rebindIfNeededLocked() {
+        guard activeConnectionLocked() == nil else { return }
+        if listener != nil && (ProcessInfo.processInfo.systemUptime - listenerStartedAt) < 1.0 {
+            return
+        }
+        cancelListenerLocked()
+        startLocked()
+    }
+
+    private func cancelListenerLocked() {
+        listenerID = UUID()
         listener?.cancel()
         listener = nil
+        listenerStartedAt = -.infinity
         actualPort = 0
+    }
+
+    private func stopLocked() {
+        cancelListenerLocked()
         for state in connections.values {
             state.connection.cancel()
         }

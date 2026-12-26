@@ -77,6 +77,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private(set) var sessionReady = false
     private(set) var micMuted = false
     private(set) var message = ""
+    private(set) var lastFailureDetail = ""
+    private(set) var actionInFlight = false
     private(set) var note: SessionNote?
     static let idleSleepDefaultsKey = "skydive.idleSleepSeconds"
 
@@ -601,7 +603,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         }
         active = true; sessionReady = false; micMuted = muteMic; pendingInitialPrompt = initialPrompt
         message = "Connecting…"; device = session
-        SkydiveKeyboardBridge.shared.start()
+        lastFailureDetail = ""
+        actionInFlight = false
+        SkydiveKeyboardBridge.shared.rebindIfNeeded()
         SkydiveKeyboardBridge.shared.setSessionActive(true)
         frameModel = model
         origin = ProcessInfo.processInfo.systemUptime
@@ -656,7 +660,21 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 }
                 try Task.checkCancellation()
                 try await connect(model,account,initialPrompt:initialPrompt)
-            } catch { if generation == id { stop(error.localizedDescription, failure) } }
+            } catch {
+                guard generation == id else { return }
+                let issue: GlideError
+                if let error = error as? GlideError {
+                    issue = error
+                } else if let error = error as? URLError {
+                    issue = .network(error)
+                } else {
+                    issue = GlideError("Skydive session failed (error \((error as NSError).code)).")
+                }
+                let fallbackCode = issue.httpStatus.map { "http_\($0)" } ?? "session_error"
+                lastFailureDetail = diagnostics.recordFailure(httpStatus:issue.httpStatus,
+                    detail:issue.diagnosticDetail ?? fallbackCode) ?? ""
+                stop(issue.message, failure)
+            }
         }
     }
 
@@ -810,6 +828,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         activity.setBackgrounded(leftApp)
         activity.start()
         diagnostics.connected()
+        lastFailureDetail = ""
         connected = true
         resume(model, allowBackground: micMuted)
         try Task.checkCancellation()
@@ -1022,7 +1041,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             try await device.command(geometry.command(for:event))
         default:
             try await CellUseRuntime.deliver(event,width:geometry.nativePixels.width,
-                                             height:geometry.nativePixels.height,to:device)
+                                             height:geometry.nativePixels.height,to:device,
+                                             maxTotalDuration:.seconds(18))
         }
     }
 
@@ -1073,10 +1093,12 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         case "error":
             diagnostics.serviceError(event,arrival:arrival)
             let code = (event["code"] as? String) ?? ((event["error"] as? [String:Any])?["code"] as? String) ?? ""
-            let msg = (event["message"] as? String) ?? ((event["error"] as? [String:Any])?["message"] as? String) ?? "The service returned an error."
             if !connected || !sessionReady || code == "invalid_session" || channel?.readyState != .open {
                 failure = .serviceError
-                throw GlideError("\(msg) Check the last action before starting again.")
+                let allowedCode = GlideError.allowlistedCode(code)
+                let suffix = allowedCode.map { " (\($0))" } ?? ""
+                throw GlideError("The service returned an error\(suffix). Check the last action before starting again.",
+                    diagnosticDetail:allowedCode.map { "service_\($0)" } ?? "service_error")
             }
             return
         case "session.closed":
@@ -1326,7 +1348,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     }
                     // Never send the model a partial scroll as the next actionable view.
                     scrollInFlight = kind == "computer.scroll"
-                    defer { scrollInFlight = false }
+                    actionInFlight = true
+                    defer { scrollInFlight = false; actionInFlight = false }
                     let pace = navigated ? 1.0 : 0.65
                     try await PhoneInputDelivery.deliver(action,settleVertical:kind != "computer.hotkey",contextIsValid:{
                         self.transition == current && self.streaming &&

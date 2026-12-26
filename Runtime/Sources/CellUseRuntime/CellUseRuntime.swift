@@ -37,8 +37,9 @@ public final class CellUseRuntime {
 
     public func start(at time: Double = ProcessInfo.processInfo.systemUptime) {
         guard runner.snapshot.status == .idle else { return }
-        SkydiveKeyboardBridge.shared.start()
-        SkydiveKeyboardBridge.shared.setSessionActive(true)
+        let bridge = SkydiveKeyboardBridge.shared
+        bridge.rebindIfNeeded()
+        bridge.setSessionActive(true)
         runner.start(at: time)
         publish()
         watchdog = Task { [weak self] in
@@ -100,7 +101,13 @@ public final class CellUseRuntime {
                                 latest.image.height == command.imageHeight &&
                                 (0...self.runner.configuration.maximumFrameAge).contains(Date().timeIntervalSince(latest.metadata.receivedAt))
                         }, send: { event in
-                            try await Self.deliver(event, width: command.imageWidth, height: command.imageHeight, to: self.session)
+                            try await Self.deliver(
+                                event,
+                                width: command.imageWidth,
+                                height: command.imageHeight,
+                                to: self.session,
+                                maxTotalDuration: .milliseconds(4500)
+                            )
                         })
                         guard !Task.isCancelled else { return }
                         self.runner.acknowledge(command: command.id, accepted: true, now: ProcessInfo.processInfo.systemUptime)
@@ -121,9 +128,21 @@ public final class CellUseRuntime {
 
     private static var lastSwitchProbeFailureAt: Double = -.infinity
 
-    public static func deliver(_ event: PhoneInputEvent, width: Int, height: Int, to session: DeviceSession) async throws {
+    public static func deliver(
+        _ event: PhoneInputEvent,
+        width: Int,
+        height: Int,
+        to session: DeviceSession,
+        maxTotalDuration: Duration? = nil
+    ) async throws {
         if case let .insertText(text) = event {
-            try await deliverText(text, to: session, bridge: SkydiveKeyboardBridge.shared, allowKeyboardSwitch: true)
+            try await deliverText(
+                text,
+                to: session,
+                bridge: SkydiveKeyboardBridge.shared,
+                allowKeyboardSwitch: true,
+                maxTotalDuration: maxTotalDuration
+            )
             return
         }
         try await session.command(nativeCommand(event, width: width, height: height))
@@ -133,19 +152,24 @@ public final class CellUseRuntime {
         _ text: String,
         to session: DeviceSession,
         bridge: SkydiveKeyboardBridge,
-        allowKeyboardSwitch: Bool = true
+        allowKeyboardSwitch: Bool = true,
+        maxTotalDuration: Duration? = nil
     ) async throws {
+        let totalDeadline = maxTotalDuration.map { ContinuousClock.now.advanced(by: $0) }
         bridge.start()
 
         // 1. Fast path: Skydive Keyboard extension is already active on 127.0.0.1
         //    (or currently finishing boot right after tapping a text field).
+        let canProbe = appleKeyboardsInfo().status != "not_found"
         var ready = bridge.isConnected
-        if !ready && allowKeyboardSwitch && bridge.hasEverConnected && shouldProbeCustomKeyboard() {
+        if !ready && allowKeyboardSwitch && bridge.hasEverConnected && canProbe {
             ready = await bridge.waitUntilConnected(timeout: .milliseconds(320))
         }
         if ready {
             do {
                 try await bridge.insertText(text)
+                lastSwitchProbeFailureAt = -.infinity
+                bridge.recordSwitchOutcome("already_connected")
                 return
             } catch {
                 // Connection dropped or timed out; fall through to switch/fallback.
@@ -153,31 +177,74 @@ public final class CellUseRuntime {
         }
 
         // 2. Auto-switch path: cycle keyboards via MRU-aware Ctrl+Space until Skydive Keyboard connects.
-        let now = ProcessInfo.processInfo.systemUptime
-        let shouldAttemptSwitch = allowKeyboardSwitch &&
-            (bridge.hasEverConnected || (now - lastSwitchProbeFailureAt) >= 10) &&
-            shouldProbeCustomKeyboard()
-        if shouldAttemptSwitch {
-            if await switchToSkydiveKeyboard(using: session, bridge: bridge) {
-                lastSwitchProbeFailureAt = -.infinity
+        let pureASCII = text.utf8.allSatisfy { (32...126).contains($0) || $0 == 10 || $0 == 13 || $0 == 9 }
+        let hidChars = pureASCII ? text.unicodeScalars.filter { $0.value != 13 }.count : 0
+        let hidEstimateMs = hidChars * 35 + 450
+        #if canImport(UIKit)
+        let canPopulateClipboard = true
+        #else
+        let canPopulateClipboard = false
+        #endif
+        // Under a tight delivery deadline on iOS, long ASCII strings would exceed the watchdog
+        // if typed char-by-char via HID; reserve paste fallback instead so switching stays viable.
+        let useHID = pureASCII && (!canPopulateClipboard || maxTotalDuration == nil || hidEstimateMs <= 1500)
+        let fallbackReserve: Duration = useHID ? .milliseconds(hidEstimateMs) : .milliseconds(700)
+        let ackReserve: Duration = .milliseconds(450)
+        let switchBudget: Duration? = totalDeadline.map { deadline in
+            ContinuousClock.now.duration(to: deadline) - fallbackReserve - ackReserve
+        }
+
+        let fallbackReason: String?
+        if !allowKeyboardSwitch {
+            fallbackReason = "switch_disabled"
+        } else if !canProbe {
+            fallbackReason = nil
+        } else if let switchBudget, switchBudget < .milliseconds(700) {
+            fallbackReason = "budget"
+        } else if ProcessInfo.processInfo.systemUptime - lastSwitchProbeFailureAt < (bridge.hasEverConnected ? 4 : 10) {
+            fallbackReason = "cooldown"
+        } else {
+            if let outcome = await switchToSkydiveKeyboard(
+                using: session,
+                bridge: bridge,
+                maxDuration: switchBudget
+            ) {
+                let ackTimeout: Duration
+                if let totalDeadline {
+                    let available = ContinuousClock.now.duration(to: totalDeadline) - fallbackReserve
+                    if available >= .seconds(2) {
+                        ackTimeout = .seconds(2)
+                    } else if available >= .milliseconds(250) {
+                        ackTimeout = available
+                    } else {
+                        ackTimeout = .milliseconds(250)
+                    }
+                } else {
+                    ackTimeout = .seconds(2)
+                }
                 do {
-                    try await bridge.insertText(text)
-                    // Detach the on-demand virtual USB keyboard immediately so iOS restores
-                    // the soft keyboard and manual Globe (🌐) switcher right away.
+                    try await bridge.insertText(text, timeout: ackTimeout)
+                    lastSwitchProbeFailureAt = -.infinity
+                    bridge.recordSwitchOutcome(outcome)
                     try? await session.command(.releaseAllInput)
                     return
                 } catch {
                     // Fall through to fallback below.
                 }
-            } else {
-                lastSwitchProbeFailureAt = ProcessInfo.processInfo.systemUptime
-                try? await session.command(.releaseAllInput)
             }
+            lastSwitchProbeFailureAt = ProcessInfo.processInfo.systemUptime
+            try? await session.command(.releaseAllInput)
+            fallbackReason = "switch_failed"
         }
 
         // 3. Graceful fallback (e.g. password fields where iOS forbids third-party keyboards,
         //    or before the user has enabled Skydive Keyboard in iOS Settings).
-        if text.utf8.allSatisfy({ (32...126).contains($0) || $0 == 10 || $0 == 13 || $0 == 9 }) {
+        if let fallbackReason {
+            bridge.recordSwitchOutcome("\(fallbackReason)_fallback_\(useHID ? "hid" : "paste")")
+        } else {
+            bridge.recordSwitchOutcome("skipped_not_in_apple_keyboards")
+        }
+        if useHID {
             for scalar in text.unicodeScalars {
                 try Task.checkCancellation()
                 if scalar.value == 10 {
@@ -206,28 +273,31 @@ public final class CellUseRuntime {
         try? await session.command(.releaseAllInput)
     }
 
-    private static func shouldProbeCustomKeyboard() -> Bool {
+    nonisolated public static func appleKeyboardsInfo() -> (count: Int, status: String) {
         #if canImport(UIKit)
         if let keyboards = UserDefaults.standard.array(forKey: "AppleKeyboards") as? [String], !keyboards.isEmpty {
             let mainID = Bundle.main.bundleIdentifier
-            return keyboards.contains { entry in
-                if let mainID, entry.hasPrefix(mainID) { return true }
-                return entry.contains(".keyboard") || entry.localizedCaseInsensitiveContains("skydive")
+            let matched = keyboards.contains { entry in
+                if let mainID, entry == mainID || entry.hasPrefix(mainID + ".") { return true }
+                return entry.localizedCaseInsensitiveContains("skydive")
             }
+            return (keyboards.count, matched ? "found" : "not_found")
         }
         #endif
-        return true
+        return (0, "unknown")
     }
 
     private static let preferredDepthKey = "skydive.keyboard.switchDepth"
 
     private static func installedKeyboardCount() -> Int? {
-        #if canImport(UIKit)
-        if let keyboards = UserDefaults.standard.array(forKey: "AppleKeyboards") as? [String], !keyboards.isEmpty {
-            return keyboards.count
-        }
-        #endif
-        return nil
+        let count = appleKeyboardsInfo().count
+        return count > 0 ? count : nil
+    }
+
+    private static func effectiveSwitchKeyboardCount() -> Int? {
+        guard let count = installedKeyboardCount() else { return nil }
+        // iOS may show one more keyboard in the switcher than AppleKeyboards lists.
+        return count >= 3 ? min(max(count + 1, 4), 5) : count
     }
 
     /// Ctrl+Space depths to try, in order, until SkydiveKeyboard connects.
@@ -236,13 +306,18 @@ public final class CellUseRuntime {
     /// order the switcher by recent use, by the Settings list, or reset after the
     /// virtual keyboard detaches. Escalating depths alone (1, 2, 3…) skip a slot under
     /// fixed-order cycling: with 3 keyboards the cumulative offsets 1, 3, 6 never reach
-    /// offset 2, so the switch bounces between the other two. Single steps first cover
-    /// fixed-order cycling; the escalating tail covers recent-use order and reset.
+    /// offset 2, so the switch bounces between the other two. Initial single steps
+    /// and an escalating tail together cover fixed order, recent-use order, and reset.
     nonisolated public static func keyboardSwitchSchedule(keyboardCount: Int?, preferredDepth: Int?) -> [Int] {
         let count = min(max(keyboardCount ?? 4, 2), 5)
-        var schedule = Array(repeating: 1, count: count - 1)
-        if count > 2 { schedule += Array(2...(count - 1)) }
-        if let preferredDepth, (1...(count - 1)).contains(preferredDepth) {
+        // count == 4 also covers an actual 3-keyboard ring; count == 5 also covers an actual 4-keyboard ring.
+        var schedule: [Int] = switch count {
+        case 2: [1]
+        case 3: [1, 1, 2]
+        case 4: [1, 1, 2, 3]
+        default: [1, 2, 4, 3, 4]
+        }
+        if let preferredDepth, (1..<count).contains(preferredDepth) {
             schedule.insert(preferredDepth, at: 0)
         }
         return schedule
@@ -250,46 +325,51 @@ public final class CellUseRuntime {
 
     private static func switchToSkydiveKeyboard(
         using session: DeviceSession,
-        bridge: SkydiveKeyboardBridge
-    ) async -> Bool {
+        bridge: SkydiveKeyboardBridge,
+        maxDuration: Duration? = nil
+    ) async -> String? {
+        if !bridge.isConnected { bridge.rebindIfNeeded() }
+        let deadline = maxDuration.map { ContinuousClock.now.advanced(by: $0) }
         let stored = UserDefaults.standard.integer(forKey: preferredDepthKey)
-        let schedule = keyboardSwitchSchedule(keyboardCount: installedKeyboardCount(),
+        let schedule = keyboardSwitchSchedule(keyboardCount: effectiveSwitchKeyboardCount(),
                                               preferredDepth: stored > 0 ? stored : nil)
+        var lastDepth: Int?
         for (attempt, depth) in schedule.enumerated() {
-            if Task.isCancelled { return false }
-            if bridge.isConnected { return true }
+            if Task.isCancelled { return nil }
+            if bridge.isConnected { break }
+            if let deadline, ContinuousClock.now.duration(to: deadline) < .milliseconds(700) {
+                break
+            }
             do {
-                // First Ctrl+Space Down holds Left Control and taps Space cleanly.
-                try await session.command(.key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
-                if depth == 1 {
-                    try await Task.sleep(for: .milliseconds(70))
-                } else {
-                    // Wait for iOS Input Switcher HUD to appear while Left Control stays held,
-                    // then pulse Space once per additional MRU slot.
-                    try await Task.sleep(for: .milliseconds(260))
-                    for _ in 2...depth {
-                        try await session.command(.key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
-                        try await Task.sleep(for: .milliseconds(150))
-                    }
+                // The HID consumer times the HUD and each Space pulse after lazy attach.
+                for _ in 0..<depth {
+                    try await session.command(.key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
                 }
                 try await session.command(.key(KeyCommand(key: .space, phase: .release, modifiers: [.control])))
-                // Detach the lazy virtual USB HID keyboard immediately before waiting:
-                // while an external HID keyboard stays attached, iOS suppresses the on-screen
-                // software keyboard and may not instantiate SkydiveKeyboard.appex.
-                try? await session.command(.releaseAllInput)
+                // The extension can launch only after the virtual keyboard detaches
+                // and iOS restores the software keyboard.
+                try await session.command(.releaseAllInput)
             } catch {
-                try? await session.command(.releaseAllInput)
-                return false
+                return nil
             }
-            // Allow cold-launching the SkydiveKeyboard extension once the soft keyboard returns.
-            // Pressing again too early moves away from Skydive just as it finishes loading.
-            if await bridge.waitUntilConnected(timeout: .milliseconds(attempt == 0 ? 1800 : 1400)) {
-                UserDefaults.standard.set(depth, forKey: preferredDepthKey)
-                return true
+            lastDepth = depth
+            // Budget for lazy HID attach and serialized HUD pulses before the extension
+            // can cold-launch. A hello immediately completes the wait.
+            var waitDuration: Duration = .milliseconds((attempt == 0 ? 1900 : 1500) + 550 + (depth - 1) * 320)
+            if let deadline {
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                if remaining <= .zero { break }
+                if remaining < waitDuration { waitDuration = remaining }
             }
+            if await bridge.waitUntilConnected(timeout: waitDuration) { break }
         }
-        UserDefaults.standard.removeObject(forKey: preferredDepthKey)
-        return bridge.isConnected
+        guard bridge.isConnected else {
+            UserDefaults.standard.removeObject(forKey: preferredDepthKey)
+            return nil
+        }
+        guard let lastDepth else { return "already_connected" }
+        UserDefaults.standard.set(lastDepth, forKey: preferredDepthKey)
+        return "switched_depth_\(lastDepth)"
     }
 
     private static func nativeModifiers(_ modifiers: PhoneKeyModifiers) -> KeyModifiers {

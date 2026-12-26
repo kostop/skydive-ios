@@ -3,8 +3,83 @@ import Security
 
 struct GlideError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let httpStatus: Int?
+    let diagnosticDetail: String?
+
+    init(_ message: String, httpStatus: Int? = nil, diagnosticDetail: String? = nil) {
+        self.message = message
+        self.httpStatus = httpStatus
+        self.diagnosticDetail = diagnosticDetail
+    }
+
     var errorDescription: String? { message }
+
+    static func network(_ error: URLError) -> GlideError {
+        let name: String
+        switch error.code {
+        case .notConnectedToInternet: name = "notConnectedToInternet"
+        case .timedOut: name = "timedOut"
+        case .cannotConnectToHost: name = "cannotConnectToHost"
+        case .cannotFindHost: name = "cannotFindHost"
+        case .secureConnectionFailed: name = "secureConnectionFailed"
+        case .networkConnectionLost: name = "networkConnectionLost"
+        case .dnsLookupFailed: name = "dnsLookupFailed"
+        default:
+            return GlideError(
+                "Network error (URLError \(error.code.rawValue)). Check your connection and retry.",
+                diagnosticDetail:"url_error_\(error.code.rawValue)"
+            )
+        }
+        return GlideError(
+            "Network error (\(name)). Check your Wi-Fi HTTP proxy or a conflict with LocalDevVPN.",
+            diagnosticDetail:"url_\(name)"
+        )
+    }
+
+    private static let allowedErrorCodes: Set<String> = [
+        "invalid_request_error", "invalid_session", "invalid_event", "invalid_parameter",
+        "client_upgrade_required", "server_error", "internal_error",
+        "rate_limit_exceeded", "rate_limit_error", "insufficient_quota",
+        "usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached",
+        "session_expired", "session_timeout", "authentication_error", "unauthorized",
+        "access_denied", "forbidden", "permission_denied", "account_deactivated",
+        "unsupported_country_region_territory", "invalid_grant", "invalid_client",
+        "invalid_token", "token_expired", "missing_bearer_token", "model_not_found",
+        "cloudflare_challenge",
+    ]
+
+    static func allowlistedCode(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let normalized = raw.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        return allowedErrorCodes.contains(normalized) ? normalized : nil
+    }
+
+    /// Extracts only allowlisted machine error codes from an HTTP error response so
+    /// arbitrary server prose or secrets never enter persisted diagnostics or MCP status.
+    static func openAIErrorCode(_ data: Data, response: HTTPURLResponse? = nil) -> String? {
+        if let mitigated = response?.value(forHTTPHeaderField:"cf-mitigated"), !mitigated.isEmpty {
+            return "cloudflare_challenge"
+        }
+        if let json = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any] {
+            let error = json["error"] as? [String:Any]
+            let candidates: [Any?] = [
+                error?["code"], json["code"], error?["type"], json["error"],
+            ]
+            for raw in candidates {
+                if let matched = allowlistedCode(raw as? String) { return matched }
+            }
+        }
+        if let text = String(data:data.prefix(2048),encoding:.utf8) {
+            let lower = text.lowercased()
+            if lower.contains("just a moment") || lower.contains("cf-chl") || lower.contains("cloudflare") {
+                return "cloudflare_challenge"
+            }
+            if lower.contains("unsupported_country_region_territory") {
+                return "unsupported_country_region_territory"
+            }
+        }
+        return nil
+    }
 }
 
 struct GlideSession: Codable {
@@ -45,25 +120,34 @@ struct SessionVault {
 }
 
 @MainActor @Observable final class GlideAccount {
+    static let userAgent = "Glide/0.30.0 (iOS) SkydiveEvents/1"
+    private static let expiredSignIn = "Your sign-in expired. Sign out and reconnect ChatGPT."
     private let issuer = "https://auth.openai.com"
     private let client = "app_EMoamEEZ73f0CkXaXp7hrann"
     private let http = URLSession(configuration: .ephemeral)
     private let vault = SessionVault()
     private var session = SessionVault().read()
+    @ObservationIgnored private var renewal: (access: String, task: Task<Void,Error>)?
     func restoreIfNeeded() {
         if session == nil && !busy { session = vault.read() }
     }
     private(set) var code = ""
     private(set) var busy = false
+    private(set) var lastUsageError = ""
+    private(set) var lastConnectionError = ""
+    private(set) var lastHTTPStatus: Int? = nil
     var signedIn: Bool { session != nil }
 
     private func post(_ path: String, _ values: [String:String], form: Bool = false) async throws -> [String:Any]? {
         var request = URLRequest(url: URL(string: issuer + path)!, timeoutInterval: 18)
         request.httpMethod = "POST"
+        request.setValue(Self.userAgent,forHTTPHeaderField:"User-Agent")
         if form {
-            var parts = URLComponents()
-            parts.queryItems = values.map { URLQueryItem(name:$0.key,value:$0.value) }
-            request.httpBody = parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B").data(using:.utf8)
+            let unreserved = CharacterSet(charactersIn:"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789*-._")
+            func encode(_ value: String) -> String {
+                value.addingPercentEncoding(withAllowedCharacters:unreserved)!.replacingOccurrences(of:"%20",with:"+")
+            }
+            request.httpBody = Data(values.map { encode($0.key) + "=" + encode($0.value) }.joined(separator:"&").utf8)
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField:"Content-Type")
         } else {
             request.httpBody = try JSONEncoder().encode(values)
@@ -71,14 +155,18 @@ struct SessionVault {
         }
         let (data,response) = try await http.data(for:request)
         try Task.checkCancellation()
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if path.hasSuffix("deviceauth/token"), [403,404].contains(status) { return nil }
-        if values["grant_type"] == "refresh_token", [400,401].contains(status) {
-            try logout()
-            throw GlideError("Your sign-in expired. Connect ChatGPT again.")
+        guard let status = (response as? HTTPURLResponse)?.statusCode else {
+            throw GlideError("OpenAI did not return an HTTP response during sign-in.")
         }
-        guard status == 200, let json = try JSONSerialization.jsonObject(with:data) as? [String:Any] else {
-            throw GlideError("Sign-in failed (HTTP \(status)). Check device code access in ChatGPT settings.")
+        if path.hasSuffix("deviceauth/token"), [403,404].contains(status) { return nil }
+        guard status == 200 else {
+            let message = values["grant_type"] == "refresh_token"
+                ? (status == 401 ? Self.expiredSignIn : "Couldn’t renew your sign-in (HTTP \(status)). Try again.")
+                : "Sign-in failed (HTTP \(status)). Check device code access in ChatGPT settings."
+            throw GlideError(message,httpStatus:status)
+        }
+        guard let json = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any] else {
+            throw GlideError("OpenAI returned an unexpected sign-in response.",httpStatus:status)
         }
         return json
     }
@@ -149,43 +237,152 @@ struct SessionVault {
     func logout() throws {
         try vault.clear()
         session = nil
+        lastUsageError = ""
     }
+
     private func renew(_ old: GlideSession) async throws {
-        guard let refresh = old.refresh, !refresh.isEmpty else {
-            try logout()
-            throw GlideError("Your sign-in expired. Connect ChatGPT again.")
+        try Task.checkCancellation()
+        guard let session else { throw GlideError(Self.expiredSignIn) }
+        guard session.access == old.access else { return }
+        if let renewal, renewal.access == old.access {
+            try await renewal.task.value
+            return
         }
-        guard let result = try await post("/oauth/token",["grant_type":"refresh_token","client_id":client,"refresh_token":refresh]),
-              let access = result["access_token"] as? String, !access.isEmpty,
-              self.session?.access == old.access else { throw GlideError("Couldn’t renew your sign-in. Try again.") }
+        // Usage and realtime can refresh together; a rotating refresh token must only be used once.
+        let task = Task { try await refreshSession(old) }
+        renewal = (old.access,task)
+        defer {
+            if renewal?.access == old.access { renewal = nil }
+        }
+        try await task.value
+    }
+
+    private func refreshSession(_ old: GlideSession) async throws {
+        guard let refresh = old.refresh, !refresh.isEmpty else {
+            throw GlideError(Self.expiredSignIn)
+        }
+        let values = ["grant_type":"refresh_token","client_id":client,"refresh_token":refresh]
+        let response: [String:Any]?
+        do {
+            response = try await post("/oauth/token",values)
+        } catch let error as GlideError where error.httpStatus == 401 {
+            guard session?.access == old.access else { return }
+            try logout()
+            throw GlideError(Self.expiredSignIn,httpStatus:401,diagnosticDetail:"oauth_refresh_401")
+        } catch let error as GlideError where error.httpStatus == 400 || error.httpStatus == 415 {
+            guard session?.access == old.access else { return }
+            do {
+                response = try await post("/oauth/token",values,form:true)
+            } catch let retry as GlideError where retry.httpStatus == 400 || retry.httpStatus == 401 {
+                guard session?.access == old.access else { return }
+                try logout()
+                throw GlideError(Self.expiredSignIn,httpStatus:retry.httpStatus,
+                    diagnosticDetail:"oauth_refresh_\(retry.httpStatus ?? 401)")
+            }
+        }
+        guard session?.access == old.access else { return }
+        guard let result = response, let access = result["access_token"] as? String, !access.isEmpty else {
+            throw GlideError("Couldn’t renew your sign-in. Try again.")
+        }
         try save(result,access:access,accountID:old.accountID,previous:old)
     }
+
     func usage() async -> AccountUsage? {
-        guard let current = session else { return nil }
+        guard var current = session else { return nil }
         var request = URLRequest(url:URL(string:"https://chatgpt.com/backend-api/wham/usage")!,
                                  cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:6)
-        request.setValue("Bearer " + current.access,forHTTPHeaderField:"Authorization")
-        request.setValue(current.accountID,forHTTPHeaderField:"ChatGPT-Account-Id")
         request.setValue("application/json",forHTTPHeaderField:"Accept")
-        guard let (data,response) = try? await http.data(for:request),
-              (response as? HTTPURLResponse)?.statusCode == 200, !Task.isCancelled,
-              session?.access == current.access,
-              let snapshot = try? JSONDecoder().decode(AccountUsage.self,from:data),
-              !snapshot.windows.isEmpty else { return nil }
-        return snapshot
+        request.setValue(Self.userAgent,forHTTPHeaderField:"User-Agent")
+        request.setValue("glide",forHTTPHeaderField:"originator")
+        do {
+            var attemptedRefresh = false
+            if let expiry = current.expires, expiry.timeIntervalSinceNow <= 90 {
+                attemptedRefresh = true
+                try? await renew(current)
+                try Task.checkCancellation()
+                guard let refreshed = session else {
+                    lastUsageError = Self.expiredSignIn
+                    return nil
+                }
+                current = refreshed
+            }
+            setAuthorization(&request,session:current)
+            var (data,response) = try await http.data(for:request)
+            try Task.checkCancellation()
+            if !attemptedRefresh, (response as? HTTPURLResponse)?.statusCode == 401,
+               (try? await renew(current)) != nil, let refreshed = session {
+                try Task.checkCancellation()
+                current = refreshed
+                setAuthorization(&request,session:current)
+                (data,response) = try await http.data(for:request)
+            }
+            try Task.checkCancellation()
+            guard let status = (response as? HTTPURLResponse)?.statusCode else {
+                lastUsageError = "No HTTP response (check Wi-Fi proxy / LocalDevVPN)."
+                return nil
+            }
+            switch status {
+            case 401: lastUsageError = "HTTP 401 (sign-in expired)"
+            case 403: lastUsageError = "HTTP 403 (check proxy region or account access)"
+            case 429: lastUsageError = "HTTP 429 (rate limit reached)"
+            case 200:
+                guard session?.access == current.access else { return nil }
+                guard let snapshot = try? JSONDecoder().decode(AccountUsage.self,from:data),
+                      !snapshot.windows.isEmpty else {
+                    lastUsageError = "No account limits were returned."
+                    return nil
+                }
+                lastUsageError = ""
+                return snapshot
+            default: lastUsageError = "HTTP \(status) (couldn’t load account limits)"
+            }
+        } catch {
+            guard !Task.isCancelled else { return nil }
+            lastUsageError = (error as? URLError).map(GlideError.network)?.message ?? "Couldn’t load account limits. Try again."
+        }
+        return nil
+    }
+
+    private func setAuthorization(_ request: inout URLRequest, session: GlideSession) {
+        request.setValue("Bearer " + session.access,forHTTPHeaderField:"Authorization")
+        request.setValue(session.accountID,forHTTPHeaderField:"ChatGPT-Account-Id")
     }
 
     func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String? = nil) async throws -> String {
-        if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow < 90 {
+        do {
+            let sdp = try await requestAnswer(sdp,width:width,height:height,
+                pairedLaunchAvailable:pairedLaunchAvailable,initialPrompt:initialPrompt)
+            try Task.checkCancellation()
+            lastConnectionError = ""
+            lastHTTPStatus = nil
+            return sdp
+        } catch {
+            try Task.checkCancellation()
+            let failure: GlideError
+            if let error = error as? GlideError {
+                failure = error
+            } else if let error = error as? URLError {
+                failure = .network(error)
+            } else {
+                failure = GlideError("Couldn’t prepare the Skydive session. Try again.")
+            }
+            lastConnectionError = failure.message
+            lastHTTPStatus = failure.httpStatus
+            throw failure
+        }
+    }
+
+    private func requestAnswer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String?) async throws -> String {
+        if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow <= 90 {
             try await renew(current)
         }
+        try Task.checkCancellation()
         guard let current = session else { throw GlideError("Sign in first.") }
         var request = URLRequest(url:URL(string:"https://chatgpt.com/realtime/sd")!, timeoutInterval:24)
         request.httpMethod = "POST"
-        request.setValue("Bearer " + current.access, forHTTPHeaderField:"Authorization")
-        request.setValue(current.accountID, forHTTPHeaderField:"ChatGPT-Account-Id")
+        setAuthorization(&request,session:current)
         request.setValue("application/json", forHTTPHeaderField:"Content-Type")
-        request.setValue("Glide/0.30.0 (iOS) SkydiveEvents/1",forHTTPHeaderField:"User-Agent")
+        request.setValue(Self.userAgent,forHTTPHeaderField:"User-Agent")
         request.setValue("glide",forHTTPHeaderField:"originator")
         // Freefall's macOS command vocabulary maps mouse motion to touch coordinates.
         let computer: [String:Any] = ["platform":"macos","reasoning_effort":"low","command_extensions":["hangup"],
@@ -239,18 +436,44 @@ struct SessionVault {
         request.httpBody = try JSONSerialization.data(withJSONObject:body)
         var (data,response) = try await http.data(for:request)
         try Task.checkCancellation()
+        var retriedSession: GlideSession?
         if (response as? HTTPURLResponse)?.statusCode == 401 {
-            try await renew(current)
-            guard let renewed = self.session else { throw GlideError("Sign in again.") }
-            request.setValue("Bearer " + renewed.access,forHTTPHeaderField:"Authorization")
-            (data,response) = try await http.data(for:request)
-            try Task.checkCancellation()
+            do {
+                try await renew(current)
+                retriedSession = self.session
+            } catch is GlideError {
+                // Preserve the realtime 401 and its response rather than replacing it with an OAuth error.
+            }
+            if let retriedSession {
+                try Task.checkCancellation()
+                setAuthorization(&request,session:retriedSession)
+                (data,response) = try await http.data(for:request)
+                try Task.checkCancellation()
+            }
         }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 || status == 201,
-              let json = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw GlideError("Skydive did not receive an HTTP response. Check your Wi-Fi HTTP proxy or LocalDevVPN.",
+                diagnosticDetail:"no_http_response")
+        }
+        let status = httpResponse.statusCode
+        guard status == 200 || status == 201 else {
+            let code = GlideError.openAIErrorCode(data,response:httpResponse)
+            let codeSuffix = code.map { " (\($0))" } ?? ""
+            let diagnostic = code.map { "http_\(status)_\($0)" } ?? "http_\(status)"
+            let message: String
+            switch status {
+            case 401: message = "HTTP 401\(codeSuffix). " + Self.expiredSignIn
+            case 403:
+                message = "Skydive access denied (HTTP 403\(codeSuffix)). Check ChatGPT plan eligibility (Free accounts may not have Skydive access), your proxy exit region, or a Cloudflare block."
+            case 429: message = "Skydive usage or rate limit reached (HTTP 429\(codeSuffix)). Try again later."
+            default: message = "Skydive declined the session (HTTP \(status)\(codeSuffix))."
+            }
+            throw GlideError(message,httpStatus:status,diagnosticDetail:diagnostic)
+        }
+        guard let json = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
               let transport = json["transport"] as? [String:Any], let answer = transport["sdp"] as? String else {
-            throw GlideError("Skydive declined the session (HTTP \(status)). Check access and usage limits. The unofficial protocol may have changed.")
+            throw GlideError("Skydive returned an unexpected session response (HTTP \(status)). The protocol may have changed.",
+                httpStatus:status,diagnosticDetail:"missing_webrtc_answer")
         }
         return answer
     }

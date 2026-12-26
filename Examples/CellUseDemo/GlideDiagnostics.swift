@@ -1,6 +1,6 @@
 import Foundation
 
-// Keep timings, app build and fixed categories only. No command payloads or message text.
+// Keep timings, app build, fixed categories and sanitized connection failures. No command payloads or message text.
 struct GlideReport: Codable, Sendable {
     enum End: String, Codable {
         case stopped, idleTimeout, setupInterrupted, connectionFailed, phoneDisconnected, channelClosed
@@ -61,8 +61,10 @@ struct GlideReport: Codable, Sendable {
         var pickupMs: Int?
         var serviceMs: Int?
     }
-    // Never persist event identifiers, free-form messages or server payloads.
+    // Never persist event identifiers, command messages or raw server payloads.
     var serviceCode: String?
+    var httpStatus: Int?
+    var failureDetail: String?
     var errorReferencesLastReply: Bool?
     var errorAfterReplyMs: Int?
     var errorQueueMs: Int?
@@ -229,6 +231,20 @@ struct GlideReport: Codable, Sendable {
         persistSync(report)
     }
     func connected() { report.connectionMs = elapsed }
+    private static func sanitizeFailureCode(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let allowed = CharacterSet(charactersIn:"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")
+        let filtered = String(trimmed.unicodeScalars.filter { allowed.contains($0) }.prefix(80))
+        return filtered.isEmpty ? nil : filtered
+    }
+
+    func recordFailure(httpStatus: Int?, detail: String?) -> String? {
+        let clean = detail.flatMap(Self.sanitizeFailureCode)
+        report.httpStatus = httpStatus
+        report.failureDetail = clean
+        return clean
+    }
     func firstSound() {
         if report.firstSoundMs == nil, let setup = report.phoneSetupMs {
             report.firstSoundMs = setup + elapsed

@@ -91,46 +91,40 @@ private actor DelayedAgent: PhoneAgent {
 
 private final class MockKeyboardPeer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "test.mock.keyboard.peer")
-    private let conn: NWConnection
+    private var connection: NWConnection?
     private var buffer = Data()
     private var inserted: [String] = []
-    private var started = false
     private let lock = NSLock()
-
-    init(port: UInt16) {
-        let nwPort = NWEndpoint.Port(rawValue: port)!
-        conn = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
-    }
 
     var receivedTexts: [String] {
         lock.lock(); defer { lock.unlock() }
         return inserted
     }
 
-    func start() {
+    func start(port: UInt16) {
         lock.lock()
-        if started {
-            lock.unlock()
-            return
-        }
-        started = true
-        lock.unlock()
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        defer { lock.unlock() }
+        guard connection == nil else { return }
+        let nwPort = NWEndpoint.Port(rawValue: port)!
+        let conn = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+        connection = conn
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
             if case .ready = state {
                 let hello = Data("{\"type\":\"hello\",\"id\":\"mock-1\",\"fullAccess\":true}\n".utf8)
-                self.conn.send(content: hello, completion: .contentProcessed { _ in })
-                self.readLoop()
+                conn.send(content: hello, completion: .contentProcessed { _ in })
+                self.readLoop(on: conn)
             }
         }
         conn.start(queue: queue)
     }
 
     func stop() {
-        conn.cancel()
+        lock.lock(); defer { lock.unlock() }
+        connection?.cancel()
     }
 
-    private func readLoop() {
+    private func readLoop(on conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
@@ -147,13 +141,13 @@ private final class MockKeyboardPeer: @unchecked Sendable {
                         self.lock.unlock()
                         if var ack = try? JSONSerialization.data(withJSONObject: ["type": "ack", "id": id, "ok": true]) {
                             ack.append(0x0A)
-                            self.conn.send(content: ack, completion: .contentProcessed { _ in })
+                            conn.send(content: ack, completion: .contentProcessed { _ in })
                         }
                     }
                 }
             }
             if !isComplete && error == nil {
-                self.readLoop()
+                self.readLoop(on: conn)
             }
         }
     }
@@ -165,9 +159,9 @@ private final class MockKeyboardPeer: @unchecked Sendable {
     let port = try #require(await bridge.startAndWaitForPort(timeout: .seconds(3)))
     #expect(port > 0)
 
-    let peer = MockKeyboardPeer(port: port)
+    let peer = MockKeyboardPeer()
     defer { peer.stop() }
-    peer.start()
+    peer.start(port: port)
 
     let connected = await bridge.waitUntilConnected(timeout: .seconds(3))
     #expect(connected)
@@ -179,6 +173,7 @@ private final class MockKeyboardPeer: @unchecked Sendable {
     let sample = "你好世界 Hello 123\n第二行 🚀"
     try await CellUseRuntime.deliverText(sample, to: owned, bridge: bridge, allowKeyboardSwitch: false)
     #expect(peer.receivedTexts == [sample])
+    #expect(bridge.diagnostics().lastSwitchOutcome == "already_connected")
     #expect(await commands.values.isEmpty)
 
     // When the keyboard extension is disconnected, pure ASCII falls back cleanly to HID key taps.
@@ -195,10 +190,58 @@ private final class MockKeyboardPeer: @unchecked Sendable {
     ])
 }
 
-@Test func keyboardSwitchScheduleReachesEveryKeyboardUnderEachCycleOrder() {
-    // Simulate N keyboards with Skydive at every possible offset from the start keyboard.
-    for count in 2...5 {
-        let schedule = CellUseRuntime.keyboardSwitchSchedule(keyboardCount: count, preferredDepth: nil)
+@Test func keyboardBridgeRebindPreservesActivePeerAndAcceptsNewPeerAfterStop() async throws {
+    let bridge = SkydiveKeyboardBridge(port: 0)
+    defer { bridge.stop() }
+    let initial = bridge.diagnostics()
+    #expect(!initial.isConnected && !initial.hasEverConnected)
+    #expect(initial.boundPort == 0)
+    #expect(initial.lastSwitchOutcome == "none")
+
+    let port = try #require(await bridge.startAndWaitForPort(timeout: .seconds(3)))
+    let peer = MockKeyboardPeer()
+    defer { peer.stop() }
+    peer.start(port: port)
+    try #require(await bridge.waitUntilConnected(timeout: .seconds(3)))
+
+    bridge.rebindIfNeeded()
+    bridge.recordSwitchOutcome("switched_depth_3")
+    let connected = bridge.diagnostics()
+    #expect(connected.isConnected && connected.hasEverConnected)
+    #expect(connected.boundPort == port)
+    #expect(connected.lastSwitchOutcome == "switched_depth_3")
+    try await bridge.insertText("active")
+    #expect(peer.receivedTexts == ["active"])
+
+    bridge.stop()
+    let stopped = bridge.diagnostics()
+    #expect(!stopped.isConnected && stopped.hasEverConnected)
+    #expect(stopped.boundPort == 0)
+    #expect(stopped.lastSwitchOutcome == "switched_depth_3")
+
+    bridge.rebindIfNeeded()
+    bridge.setSessionActive(true)
+    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    while bridge.boundPort == 0 && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    let reboundPort = bridge.boundPort
+    try #require(reboundPort != 0)
+    let newPeer = MockKeyboardPeer()
+    defer { newPeer.stop() }
+    newPeer.start(port: reboundPort)
+    try #require(await bridge.waitUntilConnected(timeout: .seconds(3)))
+    try await bridge.insertText("rebound")
+    #expect(newPeer.receivedTexts == ["rebound"])
+}
+
+@Test(arguments: 2...5)
+func keyboardSwitchScheduleReachesEveryKeyboardUnderEachCycleOrder(count: Int) {
+    // Simulate each keyboard at every possible offset both with and without a cached depth.
+    let preferredDepths: [Int?] = [nil] + (1..<count).map(Optional.some)
+    for preferredDepth in preferredDepths {
+        let schedule = CellUseRuntime.keyboardSwitchSchedule(keyboardCount: count, preferredDepth: preferredDepth)
+        if let preferredDepth { #expect(schedule.first == preferredDepth) }
         for target in 1..<count {
             // Fixed (Settings) order: offsets accumulate around the ring.
             var position = 0
@@ -221,18 +264,43 @@ private final class MockKeyboardPeer: @unchecked Sendable {
             #expect(reachedReset, "reset order: \(count) keyboards, target \(target), schedule \(schedule)")
         }
     }
-    #expect(CellUseRuntime.keyboardSwitchSchedule(keyboardCount: 3, preferredDepth: 2).first == 2)
+}
+
+@Test func keyboardSwitchScheduleUsesCompactFourKeyboardCycleAndIgnoresInvalidDepth() {
+    #expect(CellUseRuntime.keyboardSwitchSchedule(keyboardCount: 4, preferredDepth: nil) == [1, 1, 2, 3])
+    #expect(CellUseRuntime.keyboardSwitchSchedule(keyboardCount: 5, preferredDepth: nil) == [1, 2, 4, 3, 4])
     #expect(CellUseRuntime.keyboardSwitchSchedule(keyboardCount: 3, preferredDepth: 9) == [1, 1, 2])
+
+    // Verify that bumping count -> count + 1 still covers the unbumped actual keyboard ring.
+    for (effective, actual) in [(4, 3), (5, 4)] {
+        for preferred in ([nil] + (1..<effective).map(Optional.some)) {
+            let schedule = CellUseRuntime.keyboardSwitchSchedule(keyboardCount: effective, preferredDepth: preferred)
+            for target in 1..<actual {
+                var pos = 0
+                var recent = Array(0..<actual)
+                var rf = false, rr = false, r0 = false
+                for d in schedule {
+                    pos = (pos + d) % actual
+                    if pos == target { rf = true }
+                    let idx = d % actual
+                    let chosen = recent.remove(at: idx)
+                    recent.insert(chosen, at: 0)
+                    if chosen == target { rr = true }
+                    if idx == target { r0 = true }
+                }
+                #expect(rf && rr && r0, "effective \(effective) vs actual \(actual), target \(target), preferred \(String(describing: preferred))")
+            }
+        }
+    }
 }
 
 @Test @MainActor func keyboardAutoSwitchDetachesVirtualHidBeforeWaitingForExtension() async throws {
     let bridge = SkydiveKeyboardBridge(port: 0)
     defer { bridge.stop() }
-    let port = try #require(await bridge.startAndWaitForPort(timeout: .seconds(3)))
-    #expect(port > 0)
+    _ = try #require(await bridge.startAndWaitForPort(timeout: .seconds(3)))
 
     let commands = Commands()
-    let peerBox = MockKeyboardPeer(port: port)
+    let peerBox = MockKeyboardPeer()
     defer { peerBox.stop() }
 
     // Simulate iOS: the keyboard extension only boots and connects AFTER ReleaseAllInput
@@ -251,8 +319,8 @@ private final class MockKeyboardPeer: @unchecked Sendable {
         frames: AsyncStream { $0.finish() },
         command: { cmd in
             await commands.record(cmd)
-            if cmd == .releaseAllInput {
-                peerBox.start()
+            if cmd == .releaseAllInput, let port = await bridge.startAndWaitForPort(timeout: .seconds(3)) {
+                peerBox.start(port: port)
             }
         },
         disconnect: {}
@@ -265,7 +333,9 @@ private final class MockKeyboardPeer: @unchecked Sendable {
     let recorded = await commands.values
     // Expect Ctrl+Space press -> Ctrl+Space release -> ReleaseAllInput (before waiting) -> final ReleaseAllInput.
     let firstRelease = try #require(recorded.firstIndex(of: .releaseAllInput))
-    #expect(firstRelease >= 2)
+    try #require(firstRelease >= 2)
     #expect(recorded[0] == .key(KeyCommand(key: .space, phase: .press, modifiers: [.control])))
-    #expect(recorded[1] == .key(KeyCommand(key: .space, phase: .release, modifiers: [.control])))
+    #expect(recorded[firstRelease - 1] == .key(KeyCommand(key: .space, phase: .release, modifiers: [.control])))
+    #expect(recorded.last == .releaseAllInput)
+    #expect(bridge.diagnostics().lastSwitchOutcome == "switched_depth_\(firstRelease - 1)")
 }
