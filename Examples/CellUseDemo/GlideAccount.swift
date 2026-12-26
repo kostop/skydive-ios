@@ -323,6 +323,7 @@ struct SessionVault {
             }
             switch status {
             case 401: lastUsageError = "HTTP 401 (sign-in expired)"
+            case 402: lastUsageError = "HTTP 402 (plan or quota required)"
             case 403: lastUsageError = "HTTP 403 (check proxy region or account access)"
             case 429: lastUsageError = "HTTP 429 (rate limit reached)"
             case 200:
@@ -407,7 +408,7 @@ struct SessionVault {
         Carry out the user's complete spoken or typed request end-to-end, including all follow-up steps.
         Coordinates are absolute image pixels from the top left (full screen 0...\(width) x 0...\(height) is tappable). Left click taps, count>1 multi-taps, right click long-presses, drag swipes.
         Use computer.text for any text (Chinese, English, Emoji, long text, multi-line text): the client automatically switches to the bundled Skydive Keyboard extension and inserts Unicode text directly (immune to Shuangpin, Wubi, Pinyin, and third-party IMEs), with automatic HID/paste fallback for password fields. Verify the inserted text on the next screen before pressing Send/Return.
-        If computer.text leaves a text field unchanged (or another IME is still visible instead of Skydive Keyboard), NEVER give up immediately: long-press (right-click) the bottom-left Globe (🌐) key on the on-screen keyboard, tap "Skydive" in the switcher menu, wait one frame for the "Skydive 键盘 · 已连接" bar, and retry computer.text once.
+        If another keyboard is still visible at the bottom after computer.text, rapidly double-tap the bottom-left Globe (🌐) key (about 180 ms apart), or long-press Globe (about 0.6 seconds) and tap "Skydive" in the menu. Wait one frame for Skydive Keyboard's "AI 输入中" toolbar, then retry computer.text once.
         Use computer.press with return, delete, tab, escape, space, arrow keys, count, modifiers (cmd/ctrl/option/shift), or hardware buttons (home, volume_up, volume_down, mute, siri). Supported hotkeys include spotlight, app_switcher, control_center, notification_center, back, space_left, space_right, and any keys combination like ["cmd","a"] or ["cmd","v"].
         The user may speak or type in Chinese and operate Chinese apps such as WeChat, Meituan, Alipay, Taobao, Xiaohongshu, Douyin, etc.
         For vertical lists use computer.scroll instead of drags. Use negative dy for later rows, positive for earlier.
@@ -463,6 +464,8 @@ struct SessionVault {
             let message: String
             switch status {
             case 401: message = "HTTP 401\(codeSuffix). " + Self.expiredSignIn
+            case 402:
+                message = "Skydive requires an eligible active ChatGPT plan or quota (HTTP 402\(codeSuffix)). Check your ChatGPT subscription/billing or switch accounts."
             case 403:
                 message = "Skydive access denied (HTTP 403\(codeSuffix)). Check ChatGPT plan eligibility (Free accounts may not have Skydive access), your proxy exit region, or a Cloudflare block."
             case 429: message = "Skydive usage or rate limit reached (HTTP 429\(codeSuffix)). Try again later."

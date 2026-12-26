@@ -90,15 +90,26 @@ private actor DelayedAgent: PhoneAgent {
 }
 
 private final class MockKeyboardPeer: @unchecked Sendable {
+    enum Control: Equatable, Sendable {
+        case welcome(sessionActive: Bool, testMode: Bool)
+        case nextKeyboard(hasValidID: Bool)
+    }
+
     private let queue = DispatchQueue(label: "test.mock.keyboard.peer")
     private var connection: NWConnection?
     private var buffer = Data()
     private var inserted: [String] = []
+    private var controls: [Control] = []
     private let lock = NSLock()
 
     var receivedTexts: [String] {
         lock.lock(); defer { lock.unlock() }
         return inserted
+    }
+
+    var receivedControls: [Control] {
+        lock.lock(); defer { lock.unlock() }
+        return controls
     }
 
     func start(port: UInt16) {
@@ -132,10 +143,21 @@ private final class MockKeyboardPeer: @unchecked Sendable {
                 while let nl = self.buffer.firstIndex(of: 0x0A) {
                     let line = self.buffer.subdata(in: self.buffer.startIndex..<nl)
                     self.buffer.removeSubrange(self.buffer.startIndex...nl)
-                    if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                       obj["type"] as? String == "insert",
-                       let id = obj["id"] as? String,
-                       let text = obj["text"] as? String {
+                    guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+                    switch obj["type"] as? String {
+                    case "welcome":
+                        guard let sessionActive = obj["sessionActive"] as? Bool,
+                              let testMode = obj["testMode"] as? Bool else { continue }
+                        self.lock.lock()
+                        self.controls.append(.welcome(sessionActive: sessionActive, testMode: testMode))
+                        self.lock.unlock()
+                    case "nextKeyboard":
+                        let id = (obj["id"] as? String).flatMap { UUID(uuidString: $0) }
+                        self.lock.lock()
+                        self.controls.append(.nextKeyboard(hasValidID: id != nil))
+                        self.lock.unlock()
+                    case "insert":
+                        guard let id = obj["id"] as? String, let text = obj["text"] as? String else { continue }
                         self.lock.lock()
                         self.inserted.append(text)
                         self.lock.unlock()
@@ -143,6 +165,8 @@ private final class MockKeyboardPeer: @unchecked Sendable {
                             ack.append(0x0A)
                             conn.send(content: ack, completion: .contentProcessed { _ in })
                         }
+                    default:
+                        break
                     }
                 }
             }
@@ -187,6 +211,41 @@ private final class MockKeyboardPeer: @unchecked Sendable {
         .keyTap(.character("b"), modifiers: []),
         .keyTap(.return, modifiers: []),
         .releaseAllInput,
+    ])
+}
+
+@Test func keyboardBridgeReturnsToNextKeyboardOnlyOutsideTestMode() async throws {
+    let bridge = SkydiveKeyboardBridge(port: 0)
+    defer { bridge.stop() }
+    let port = try #require(await bridge.startAndWaitForPort())
+
+    let peer = MockKeyboardPeer()
+    defer { peer.stop() }
+    peer.start(port: port)
+    try #require(await bridge.waitUntilConnected(timeout: .seconds(2)))
+
+    bridge.setTestMode(true)
+    bridge.setSessionActive(true)
+    bridge.setSessionActive(false)
+    // The insert ACK comes after the peer reads all previously sent control lines.
+    try await bridge.insertText("Local test")
+    let duringTest = peer.receivedControls
+    #expect(duringTest == [
+        .welcome(sessionActive: false, testMode: false),
+        .welcome(sessionActive: false, testMode: true),
+        .welcome(sessionActive: true, testMode: true),
+        .welcome(sessionActive: false, testMode: true),
+    ])
+
+    bridge.setTestMode(false)
+    bridge.setSessionActive(true)
+    bridge.setSessionActive(false)
+    try await bridge.insertText("Wire barrier")
+    #expect(Array(peer.receivedControls.dropFirst(duringTest.count)) == [
+        .welcome(sessionActive: false, testMode: false),
+        .welcome(sessionActive: true, testMode: false),
+        .nextKeyboard(hasValidID: true),
+        .welcome(sessionActive: false, testMode: false),
     ])
 }
 

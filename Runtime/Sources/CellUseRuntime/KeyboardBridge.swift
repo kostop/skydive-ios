@@ -53,6 +53,7 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
     private var listenerStartedAt: Double = -.infinity
     private var actualPort: UInt16 = 0
     private var sessionActive = false
+    private var testMode = false
     private var connections: [UUID: ConnectionState] = [:]
     private var activeConnectionID: UUID?
     private var everConnected = false
@@ -102,9 +103,24 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
             guard let self else { return }
             self.sessionActive = active
             if active && self.listener == nil { self.startLocked() }
-            for state in self.connections.values {
-                self.sendWelcomeLocked(on: state.connection)
-            }
+            if !active && !self.testMode { self.requestNextKeyboardLocked() }
+            self.broadcastWelcomeLocked()
+        }
+    }
+
+    public func setTestMode(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.testMode = active
+            if active && self.listener == nil { self.startLocked() }
+            self.broadcastWelcomeLocked()
+        }
+    }
+
+    /// Asks the active keyboard to switch away without waiting for an ACK.
+    public func requestNextKeyboard() {
+        queue.async { [weak self] in
+            self?.requestNextKeyboardLocked()
         }
     }
 
@@ -152,7 +168,7 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
         queue.sync { everConnected }
     }
 
-    /// Monotonic `systemUptime` of the most recent keyboard command sent over the bridge.
+    /// Monotonic `systemUptime` of the most recent text-editing command sent over the bridge.
     public var lastCommandAt: Double {
         queue.sync { lastCommandTimestamp }
     }
@@ -442,8 +458,22 @@ public final class SkydiveKeyboardBridge: @unchecked Sendable {
         }
     }
 
+    private func broadcastWelcomeLocked() {
+        for state in connections.values {
+            sendWelcomeLocked(on: state.connection)
+        }
+    }
+
     private func sendWelcomeLocked(on conn: NWConnection) {
-        let payload: [String: Any] = ["type": "welcome", "sessionActive": sessionActive]
+        sendLineLocked(["type": "welcome", "sessionActive": sessionActive, "testMode": testMode], on: conn)
+    }
+
+    private func requestNextKeyboardLocked() {
+        guard let (_, state) = activeConnectionLocked() else { return }
+        sendLineLocked(["type": "nextKeyboard", "id": UUID().uuidString], on: state.connection)
+    }
+
+    private func sendLineLocked(_ payload: [String: Any], on conn: NWConnection) {
         guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         data.append(0x0A)
         conn.send(content: data, completion: .contentProcessed { _ in })

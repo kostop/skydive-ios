@@ -788,7 +788,7 @@ private struct SkydiveKeyboardSetup: View {
                 Text("1. Open Settings → General → Keyboard → Keyboards.")
                 Text("2. Tap Add New Keyboard… and choose Skydive.")
                 Text("3. Tap Skydive and turn on Allow Full Access (required for local 127.0.0.1 loopback).")
-                Text("4. During live or local runs, Skydive automatically switches via Ctrl+Space and inserts Chinese/English Unicode directly.")
+                Text("4. Skydive switches keyboards to type during a session and returns to your usual keyboard when it ends.")
             }
             Section("Local Test") {
                 TextField("Tap here and switch to Skydive keyboard", text: $sample, axis: .vertical)
@@ -815,7 +815,8 @@ private struct SkydiveKeyboardSetup: View {
         .navigationTitle("Skydive Keyboard")
         .task(id:scenePhase) {
             guard scenePhase == .active else { return }
-            SkydiveKeyboardBridge.shared.start()
+            SkydiveKeyboardBridge.shared.setTestMode(true)
+            defer { SkydiveKeyboardBridge.shared.setTestMode(false) }
             appleKeyboards = CellUseRuntime.appleKeyboardsInfo()
             while !Task.isCancelled {
                 let snapshot = SkydiveKeyboardBridge.shared.diagnostics()
@@ -823,6 +824,7 @@ private struct SkydiveKeyboardSetup: View {
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
+        .onDisappear { SkydiveKeyboardBridge.shared.setTestMode(false) }
     }
 }
 
