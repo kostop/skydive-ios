@@ -103,6 +103,7 @@ actor GlideAgent: PhoneAgent {
                 case .typeText: String(localized: "Type text", bundle: .skydive, locale: .skydive)
                 case .key: String(localized: "Key press", bundle: .skydive, locale: .skydive)
                 case .shortcut: String(localized: "Shortcut", bundle: .skydive, locale: .skydive)
+                case .button: String(localized: "Hardware button", bundle: .skydive, locale: .skydive)
                 case .wait: String(localized: "Wait", bundle: .skydive, locale: .skydive)
                 case .finish: String(localized: "Finish", bundle: .skydive, locale: .skydive)
                 }
