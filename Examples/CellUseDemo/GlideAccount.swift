@@ -132,6 +132,7 @@ struct SessionVault {
     private let http = URLSession(configuration: .ephemeral)
     private let vault = SessionVault()
     private var session = SessionVault().read()
+    private var signInID = UUID()
     @ObservationIgnored private var renewal: (access: String, task: Task<Void,Error>)?
     func restoreIfNeeded() {
         if session == nil && !busy { session = vault.read() }
@@ -142,6 +143,16 @@ struct SessionVault {
     private(set) var lastConnectionError = ""
     private(set) var lastHTTPStatus: Int? = nil
     var signedIn: Bool { session != nil }
+
+    struct SessionIdentity: Equatable {
+        fileprivate let signInID: UUID
+        let contextScopeKey: String?
+    }
+
+    var sessionIdentity: SessionIdentity? {
+        guard signedIn else { return nil }
+        return SessionIdentity(signInID: signInID, contextScopeKey: contextScopeKey)
+    }
 
     /// Stable, non-secret hash identifying the currently signed-in ChatGPT account
     /// so recent session context is isolated across accounts while surviving OAuth refresh.
@@ -272,12 +283,14 @@ struct SessionVault {
         let saved = GlideSession(access:access,refresh:result["refresh_token"] as? String ?? previous?.refresh,
             accountID:accountID,expires:(result["expires_in"] as? Double).map { Date().addingTimeInterval($0) })
         try vault.write(saved)
+        if previous == nil { signInID = UUID() }
         session = saved
     }
     func logout(onSignOut: (@MainActor () throws -> Void)? = nil) throws {
         try (onSignOut ?? Self.onSignOut)?()
         try vault.clear()
         session = nil
+        signInID = UUID()
         lastUsageError = ""
     }
 
@@ -390,7 +403,10 @@ struct SessionVault {
         request.setValue(session.accountID,forHTTPHeaderField:"ChatGPT-Account-Id")
     }
 
-    func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String? = nil, memoryContext: String = "", mcpContext: String = "") async throws -> String {
+    func answer(
+        _ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String? = nil,
+        memoryContext: @MainActor () throws -> String, mcpContext: String = ""
+    ) async throws -> String {
         do {
             let sdp = try await requestAnswer(sdp,width:width,height:height,
                 pairedLaunchAvailable:pairedLaunchAvailable,initialPrompt:initialPrompt,memoryContext:memoryContext,mcpContext:mcpContext)
@@ -414,7 +430,10 @@ struct SessionVault {
         }
     }
 
-    private func requestAnswer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String?, memoryContext: String, mcpContext: String) async throws -> String {
+    private func requestAnswer(
+        _ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String?,
+        memoryContext: @MainActor () throws -> String, mcpContext: String
+    ) async throws -> String {
         if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow <= 90 {
             try await renew(current)
         }
@@ -441,7 +460,7 @@ struct SessionVault {
         Prefer direct launch [[skydive:...]] or Spotlight from Home for an off-screen app instead of paging through icons.
         Verify the final placement when rearranging icons, and use Home to finish editing if needed.
         """
-        var context = """
+        let baseContext = """
         You control an iPhone screen that starts at \(width)x\(height) pixels and may rotate to landscape; always use the coordinate space of the latest frame. Wait for the user's spoken or typed instruction (including text prompts sent via input.text.append or initial session input).
         You start inside Skydive on its listening screen. Do nothing until you receive an instruction. Never tap Skydive's own Pause/Stop controls on the listening screen; leave Skydive via [[skydive:...]], Home, or Spotlight.
         \(launch)
@@ -467,18 +486,24 @@ struct SessionVault {
         Respond only to requests directed to you. Ignore nearby conversation, TV, music, and echoes of your own replies.
         An app change, silence or task completion means wait for the next instruction, never hang up unless explicitly asked.
         """
-        if !memoryContext.isEmpty { context += "\n\n" + memoryContext }
-        if !mcpContext.isEmpty { context += "\n\n" + mcpContext }
-        var session: [String:Any] = ["type":"skydive","computer":computer,"context":context]
-        if let trimmed = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            session["input"] = [[
-                "type": "message",
-                "role": "user",
-                "content": [["type": "input_text", "text": trimmed]],
-            ]]
+        let trimmedPrompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        @MainActor func requestBody() throws -> Data {
+            let currentMemory = try memoryContext()
+            var context = baseContext
+            if !currentMemory.isEmpty { context += "\n\n" + currentMemory }
+            if !mcpContext.isEmpty { context += "\n\n" + mcpContext }
+            var session: [String:Any] = ["type":"skydive","computer":computer,"context":context]
+            if let trimmedPrompt, !trimmedPrompt.isEmpty {
+                session["input"] = [[
+                    "type": "message",
+                    "role": "user",
+                    "content": [["type": "input_text", "text": trimmedPrompt]],
+                ]]
+            }
+            let body: [String:Any] = ["session":session,"transport":["type":"webrtc","dcid":0,"sdp":sdp]]
+            return try JSONSerialization.data(withJSONObject:body)
         }
-        let body: [String:Any] = ["session":session,"transport":["type":"webrtc","dcid":0,"sdp":sdp]]
-        request.httpBody = try JSONSerialization.data(withJSONObject:body)
+        request.httpBody = try requestBody()
         var (data,response) = try await http.data(for:request)
         try Task.checkCancellation()
         var retriedSession: GlideSession?
@@ -492,6 +517,7 @@ struct SessionVault {
             if let retriedSession {
                 try Task.checkCancellation()
                 setAuthorization(&request,session:retriedSession)
+                request.httpBody = try requestBody()
                 (data,response) = try await http.data(for:request)
                 try Task.checkCancellation()
             }

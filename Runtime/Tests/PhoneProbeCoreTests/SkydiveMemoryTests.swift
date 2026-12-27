@@ -173,11 +173,14 @@ private func expectMissingMemoryFile(_ file: URL, in storage: SkydiveMemoryStora
     #expect(withheld.contains("Keep replies concise."))
     #expect(!withheld.contains("Alpha turn"))
 
-    // Switching to another account clears recent turns and preserves standing preferences.
+    // Switching accounts clears every window, including inactive ones.
+    SkydiveMemoryFormatter.createConversation(title: "Other window", now: sampleTime, in: &snapshot)
     #expect(SkydiveMemoryFormatter.scopeTurns(to: "acct_beta", in: &snapshot))
     #expect(snapshot.contextAccountID == "acct_beta")
-    #expect(snapshot.turns.isEmpty)
+    #expect(snapshot.conversations.isEmpty)
+    #expect(snapshot.activeConversationID == nil)
     #expect(snapshot.customInstructions == "Keep replies concise.")
+    #expect(snapshot.continuityEnabled)
 
     // Unscoped snapshot with mixed manual and legacy session turns preserves only manual notes on bind.
     var legacy = SkydiveMemorySnapshot(turns: [
@@ -208,4 +211,162 @@ private func expectMissingMemoryFile(_ file: URL, in storage: SkydiveMemoryStora
         SkydiveMemoryTurn(role: .user, text: "Original prompt", timestamp: submittedAt.addingTimeInterval(1), source: "typed"),
         into: &snapshot
     ))
+}
+
+@Test func memoryMigratesLegacyTurnsToAnActiveV2Conversation() throws {
+    let json = """
+    {
+      "version": 1, "customInstructions": "Keep it brief.", "continuityEnabled": false,
+      "contextAccountID": "acct_alpha", "turns": [
+        {"id":"00000000-0000-0000-0000-000000000001","role":"user","text":"First","timestamp":10,"source":"typed"},
+        {"id":"00000000-0000-0000-0000-000000000002","role":"assistant","text":"Last","timestamp":15,"source":"reply"}
+      ]
+    }
+    """
+    let decoder = JSONDecoder()
+    for legacy in [json, json.replacingOccurrences(of: "\"turns\":", with: "\"conversations\": [], \"turns\":")] {
+        let snapshot = try decoder.decode(SkydiveMemorySnapshot.self, from: Data(legacy.utf8))
+        let conversation = try #require(SkydiveMemoryFormatter.activeConversation(in: snapshot))
+        #expect(snapshot.conversations.count == 1)
+        #expect(conversation.title.isEmpty)
+        #expect(conversation.createdAt == Date(timeIntervalSinceReferenceDate: 10))
+        #expect(conversation.updatedAt == Date(timeIntervalSinceReferenceDate: 15))
+        #expect(conversation.turns.map(\.text) == ["First", "Last"])
+        #expect(conversation.turns.map(\.source) == ["typed", "reply"])
+        #expect(snapshot.contextAccountID == "acct_alpha")
+        #expect(snapshot.customInstructions == "Keep it brief.")
+        #expect(!snapshot.continuityEnabled)
+
+        let data = try JSONEncoder().encode(snapshot)
+        let encoded = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(encoded["version"] as? Int == 2)
+        #expect(encoded["turns"] == nil)
+        #expect(try decoder.decode(SkydiveMemorySnapshot.self, from: data) == snapshot)
+    }
+}
+
+@Test func memoryManagesConversationsAndPrunesLeastRecentlyUpdated() throws {
+    var snapshot = SkydiveMemorySnapshot()
+    let first = SkydiveMemoryFormatter.createConversation(now: sampleTime, in: &snapshot, maxConversations: 2)
+    let second = SkydiveMemoryFormatter.createConversation(now: sampleTime.addingTimeInterval(1), in: &snapshot, maxConversations: 2)
+    #expect(SkydiveMemoryFormatter.selectConversation(id: first.id, in: &snapshot))
+    #expect(SkydiveMemoryFormatter.activeConversation(in: snapshot)?.id == first.id)
+    #expect(SkydiveMemoryFormatter.appendTurn(
+        SkydiveMemoryTurn(role: .user, text: "Updated", timestamp: sampleTime.addingTimeInterval(2)),
+        into: &snapshot
+    ))
+
+    let third = SkydiveMemoryFormatter.createConversation(now: sampleTime.addingTimeInterval(3), in: &snapshot, maxConversations: 2)
+    #expect(Set(snapshot.conversations.map(\.id)) == Set([first.id, third.id]))
+    #expect(snapshot.activeConversationID == third.id)
+    #expect(!SkydiveMemoryFormatter.selectConversation(id: second.id, in: &snapshot))
+    let longTitle = "  会话\n" + String(repeating: "👩🏽‍🚀", count: 70)
+    #expect(SkydiveMemoryFormatter.renameConversation(id: first.id, title: longTitle, in: &snapshot))
+    let renamed = try #require(snapshot.conversations.first { $0.id == first.id })
+    #expect(renamed.title.count == SkydiveMemoryFormatter.maxConversationTitleChars)
+    #expect(SkydiveMemoryFormatter.displayTitle(for: renamed, maxChars: 5) == "会话 👩🏽‍🚀…")
+    #expect(renamed.turns.map(\.text) == ["Updated"])
+    #expect(snapshot.activeConversationID == third.id)
+
+    let fourth = SkydiveMemoryFormatter.createConversation(now: sampleTime.addingTimeInterval(4), in: &snapshot)
+    #expect(SkydiveMemoryFormatter.deleteConversation(id: fourth.id, in: &snapshot))
+    #expect(snapshot.activeConversationID == third.id)
+    #expect(SkydiveMemoryFormatter.deleteConversation(id: first.id, in: &snapshot))
+    #expect(snapshot.activeConversationID == third.id)
+    #expect(SkydiveMemoryFormatter.deleteConversation(id: third.id, in: &snapshot))
+    #expect(snapshot.activeConversationID == nil)
+    #expect(!SkydiveMemoryFormatter.deleteConversation(id: first.id, in: &snapshot))
+}
+
+@Test func memoryProtectsPreviouslySelectedWindowAtCapacity() {
+    var snapshot = SkydiveMemorySnapshot()
+    let selected = SkydiveMemoryFormatter.createConversation(now: sampleTime, in: &snapshot)
+    let inactive = SkydiveMemoryFormatter.createConversation(now: sampleTime.addingTimeInterval(1), in: &snapshot)
+    let recent = SkydiveMemoryFormatter.createConversation(now: sampleTime.addingTimeInterval(2), in: &snapshot)
+    #expect(SkydiveMemoryFormatter.selectConversation(id: selected.id, in: &snapshot))
+
+    let next = SkydiveMemoryFormatter.createConversation(now: sampleTime.addingTimeInterval(3), in: &snapshot, maxConversations: 3)
+    #expect(Set(snapshot.conversations.map(\.id)) == Set([selected.id, recent.id, next.id]))
+    #expect(snapshot.activeConversationID == next.id)
+    #expect(!SkydiveMemoryFormatter.selectConversation(id: inactive.id, in: &snapshot))
+
+    let only = SkydiveMemoryFormatter.createConversation(now: sampleTime.addingTimeInterval(4), in: &snapshot, maxConversations: 1)
+    #expect(snapshot.conversations == [only])
+    #expect(snapshot.activeConversationID == only.id)
+}
+
+@Test func pinnedOfferContextHonorsCurrentContinuityAndHistory() {
+    var snapshot = SkydiveMemorySnapshot(customInstructions: "Standing preference.")
+    let pinned = SkydiveMemoryFormatter.createConversation(now: sampleTime, in: &snapshot)
+    SkydiveMemoryFormatter.appendTurn(
+        SkydiveMemoryTurn(role: .user, text: "Pinned history", timestamp: sampleTime), into: &snapshot
+    )
+    let other = SkydiveMemoryFormatter.createConversation(now: sampleTime, in: &snapshot)
+    SkydiveMemoryFormatter.appendTurn(
+        SkydiveMemoryTurn(role: .user, text: "Other window", timestamp: sampleTime), into: &snapshot
+    )
+
+    let pinnedContext = SkydiveMemoryFormatter.buildContextSection(from: snapshot, conversationID: pinned.id)
+    #expect(pinnedContext.contains("Pinned history"))
+    #expect(!pinnedContext.contains("Other window"))
+    snapshot.continuityEnabled = false
+    let preferencesOnly = SkydiveMemoryFormatter.buildContextSection(from: snapshot, conversationID: pinned.id)
+    #expect(preferencesOnly.contains("Standing preference."))
+    #expect(!preferencesOnly.contains("Pinned history"))
+    #expect(!preferencesOnly.contains("Other window"))
+
+    snapshot.continuityEnabled = true
+    #expect(SkydiveMemoryFormatter.selectConversation(id: pinned.id, in: &snapshot))
+    snapshot.turns = []
+    #expect(SkydiveMemoryFormatter.selectConversation(id: other.id, in: &snapshot))
+    #expect(SkydiveMemoryFormatter.buildContextSection(from: snapshot, conversationID: pinned.id) == preferencesOnly)
+    #expect(SkydiveMemoryFormatter.deleteConversation(id: pinned.id, in: &snapshot))
+    #expect(SkydiveMemoryFormatter.buildContextSection(from: snapshot, conversationID: pinned.id) == preferencesOnly)
+}
+
+@Test func memorySharesPreferencesButOnlyInjectsTheActiveWindow() throws {
+    var snapshot = SkydiveMemorySnapshot(customInstructions: "Use metric units.")
+    let first = SkydiveMemoryFormatter.createConversation(now: sampleTime, in: &snapshot)
+    SkydiveMemoryFormatter.appendTurn(SkydiveMemoryTurn(role: .assistant, text: "Opening reply", timestamp: sampleTime), into: &snapshot)
+    let opening = try #require(SkydiveMemoryFormatter.activeConversation(in: snapshot))
+    #expect(SkydiveMemoryFormatter.displayTitle(for: opening) == "Opening reply")
+    SkydiveMemoryFormatter.appendTurn(SkydiveMemoryTurn(role: .user, text: "   Trip\nbudget  ", timestamp: sampleTime), into: &snapshot)
+    let untitled = try #require(SkydiveMemoryFormatter.activeConversation(in: snapshot))
+    #expect(SkydiveMemoryFormatter.displayTitle(for: untitled) == "Trip budget")
+
+    let second = SkydiveMemoryFormatter.createConversation(now: sampleTime, in: &snapshot)
+    #expect(SkydiveMemoryFormatter.displayTitle(for: second).isEmpty)
+    let newContext = SkydiveMemoryFormatter.buildContextSection(from: snapshot)
+    #expect(newContext.contains("Use metric units."))
+    #expect(!newContext.contains("Trip budget"))
+    SkydiveMemoryFormatter.appendTurn(SkydiveMemoryTurn(role: .user, text: "Dinner plans", timestamp: sampleTime), into: &snapshot)
+    let secondContext = SkydiveMemoryFormatter.buildContextSection(from: snapshot)
+    #expect(secondContext.contains("Dinner plans"))
+    #expect(!secondContext.contains("Opening reply"))
+
+    #expect(SkydiveMemoryFormatter.selectConversation(id: first.id, in: &snapshot))
+    let reopened = SkydiveMemoryFormatter.buildContextSection(from: snapshot)
+    #expect(reopened.contains("Use metric units."))
+    #expect(reopened.contains("Trip budget"))
+    #expect(!reopened.contains("Dinner plans"))
+}
+
+@Test func memoryPinsLateTurnsAndIgnoresWritesToDeletedWindows() throws {
+    var snapshot = SkydiveMemorySnapshot()
+    let first = SkydiveMemoryFormatter.createConversation(now: sampleTime, in: &snapshot)
+    let next = SkydiveMemoryFormatter.createConversation(now: sampleTime, in: &snapshot)
+    let reply = SkydiveMemoryTurn(role: .assistant, text: "Late reply", timestamp: sampleTime.addingTimeInterval(2))
+    let prompt = SkydiveMemoryTurn(role: .user, text: "Earlier prompt", timestamp: sampleTime.addingTimeInterval(1))
+    #expect(SkydiveMemoryFormatter.appendTurn(reply, into: &snapshot, conversationID: first.id))
+    #expect(SkydiveMemoryFormatter.appendTurn(prompt, into: &snapshot, conversationID: first.id))
+    #expect(!SkydiveMemoryFormatter.appendTurn(reply, into: &snapshot, conversationID: first.id))
+    let original = try #require(snapshot.conversations.first { $0.id == first.id })
+    #expect(original.turns == [prompt, reply])
+    #expect(original.updatedAt == reply.timestamp)
+    #expect(snapshot.activeConversationID == next.id)
+    #expect(snapshot.turns.isEmpty)
+
+    #expect(SkydiveMemoryFormatter.deleteConversation(id: first.id, in: &snapshot))
+    #expect(!SkydiveMemoryFormatter.appendTurn(reply, into: &snapshot, conversationID: first.id))
+    #expect(snapshot.conversations == [next])
 }

@@ -108,8 +108,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         source: "start"
     )
     private var idleWatchdog: Task<Void, Never>?
-    private(set) var noteLog: [CapturedNote] = []
+    private var noteLog: [CapturedNote] = []
     private var nextNoteSequence = 0
+    @ObservationIgnored private var stoppedPromptResults: (generation: UUID, notes: [CapturedNote], inputs: Int)?
 
     static func loadIdleSleepSeconds() -> Double {
         if UserDefaults.standard.object(forKey: idleSleepDefaultsKey) == nil {
@@ -203,8 +204,12 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     var currentNoteSequence: Int { nextNoteSequence }
 
-    func notes(after sequence: Int) -> [CapturedNote] {
-        noteLog.filter { $0.sequence > sequence }
+    func promptResults(for generation: UUID, after sequence: Int) -> (notes: [CapturedNote], inputs: Int)? {
+        if self.generation == generation {
+            return (noteLog.filter { $0.sequence > sequence }, inputs)
+        }
+        guard let stoppedPromptResults, stoppedPromptResults.generation == generation else { return nil }
+        return (stoppedPromptResults.notes.filter { $0.sequence > sequence }, stoppedPromptResults.inputs)
     }
 
     private func display(_ next: SessionNote?, arrival: Double? = nil, isTransientNavigation: Bool = false) {
@@ -317,7 +322,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var frameTime = Date.distantPast
     private var lastAction = Date.distantPast
     private var checking = false
-    private var generation = UUID()
+    private(set) var generation = UUID()
+    @ObservationIgnored private var sessionConversationID: UUID?
+    @ObservationIgnored private var sessionPendingNewConversation = false
+    @ObservationIgnored private var sessionIdentity: GlideAccount.SessionIdentity?
     private var device: DeviceSession?
     private var screenGeometry: GlideScreenGeometry?
     private var inputSince = 0.0
@@ -570,7 +578,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         if armed { shareAfter = Date().addingTimeInterval(0.25) }
     }
 
-    func stop(_ reason: String = String(localized: "Session ended.", bundle: .skydive, locale: .skydive), _ end: GlideReport.End = .stopped) {
+    func stop(
+        _ reason: String = String(localized: "Session ended.", bundle: .skydive, locale: .skydive),
+        _ end: GlideReport.End = .stopped, keepPhoneControl: Bool = false
+    ) {
         guard active else { return }
         SkydiveKeyboardBridge.shared.setSessionActive(false)
         launcher.cancelLaunch()
@@ -591,8 +602,12 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         diagnostics.finish(end)
         if let usageAccount { diagnostics.measureEnd(usageAccount) }
         needsUnmute = false
+        stoppedPromptResults = (generation, noteLog, inputs)
         active = false; connected = false; sessionReady = false; generation = UUID()
         armed = false; paused = false; pendingInitialPrompt = nil
+        sessionConversationID = nil
+        sessionPendingNewConversation = false
+        sessionIdentity = nil
         pendingAssistantTranscripts.removeAll()
         pendingAssistantTranscriptOrder.removeAll()
         cancelMCPTasks()
@@ -605,7 +620,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         frameGate.signal()
         frameModel?.liveFrameSignal?.finish()
         frameModel?.liveFrameSignal = nil
-        if let model = frameModel, let id = device?.id {
+        if !keepPhoneControl, let model = frameModel, let id = device?.id {
             // Stop local capture too. Leave the paired VPN available.
             Task { @MainActor in
                 guard !self.active, model.session?.id == id, !model.closing else { return }
@@ -622,7 +637,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         callFactory = nil
         capture = nil
         try? AVAudioSession.sharedInstance().setPreferredInput(nil)
-        try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+        if !keepPhoneControl {
+            try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+        }
         message = end == .stopped || end == .hangup ? "" : reason
     }
 
@@ -631,13 +648,21 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         _ account: GlideAccount,
         meter: Task<AccountUsage?,Never>,
         tappedAt: Double,
+        conversationID: UUID?,
+        pendingNewConversation: Bool = false,
         muteMic: Bool = false,
-        initialPrompt: String? = nil
-    ) {
-        guard !active, model.canArmControlDemo, let session = model.session,
+        initialPrompt: String? = nil,
+        allowBackground: Bool = false
+    ) -> Bool {
+        guard !active, let identity = account.sessionIdentity,
+              model.canArmControlDemo(allowBackground: allowBackground), let session = model.session,
               let geometry = model.latestFrame?.glideGeometry else {
-            message = String(localized: "Skydive couldn’t read your screen.", bundle: .skydive, locale: .skydive); return
+            message = String(localized: "Skydive couldn’t read your screen.", bundle: .skydive, locale: .skydive)
+            return false
         }
+        sessionIdentity = identity
+        sessionConversationID = pendingNewConversation ? nil : conversationID
+        sessionPendingNewConversation = pendingNewConversation
         active = true; sessionReady = false; micMuted = muteMic; pendingInitialPrompt = initialPrompt
         pendingAssistantTranscripts.removeAll()
         pendingAssistantTranscriptOrder.removeAll()
@@ -698,7 +723,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     throw GlideError(String(localized: "Allow microphone access in Settings.", bundle: .skydive, locale: .skydive))
                 }
                 try Task.checkCancellation()
-                try await connect(model,account,initialPrompt:initialPrompt)
+                try await connect(model, account, initialPrompt: initialPrompt, allowBackground: allowBackground)
             } catch {
                 guard generation == id else { return }
                 let issue: GlideError
@@ -715,6 +740,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 stop(issue.message, failure)
             }
         }
+        return true
     }
 
     func waitUntilSessionReady(timeout: Duration = .seconds(15)) async -> Bool {
@@ -759,17 +785,22 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         try Task.checkCancellation()
         guard generation == submittedIn else { throw GlideError(String(localized: "Skydive session changed.", bundle: .skydive, locale: .skydive)) }
         let submittedAt = Date()
-        let accountKey = usageAccount?.contextScopeKey
         noteUserActivity(source: "keyboard")
         let eventID = try await appendTextInput(trimmed, ackTimeout: ackTimeout)
         if generation == submittedIn {
-            SkydiveMemoryStore.shared.record(
-                role: .user, text: trimmed, source: "typed", date: submittedAt,
-                accountKey: accountKey ?? usageAccount?.contextScopeKey
-            )
+            recordMemory(role: .user, text: trimmed, source: "typed", date: submittedAt)
             noteUserActivity(source: "keyboard")
         }
         return eventID
+    }
+
+    private func recordMemory(role: SkydiveMemoryRole, text: String, source: String, date: Date = Date()) {
+        guard let sessionConversationID, let sessionIdentity,
+              usageAccount?.sessionIdentity == sessionIdentity else { return }
+        SkydiveMemoryStore.shared.record(
+            role: role, text: text, source: source, date: date,
+            accountKey: sessionIdentity.contextScopeKey, conversationID: sessionConversationID
+        )
     }
 
     private func cancelMCPTasks() {
@@ -863,7 +894,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         try audio.setActive(true)
     }
 
-    private func connect(_ model: ProbeModel, _ account: GlideAccount, initialPrompt: String? = nil) async throws {
+    private func connect(_ model: ProbeModel, _ account: GlideAccount, initialPrompt: String?, allowBackground: Bool) async throws {
         do { try Self.activateAudio() } catch { if !micMuted { throw error } }
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
@@ -898,17 +929,41 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         try await pc.setLocalDescription(offer)
         for _ in 0..<150 where pc.iceGatheringState != .complete { try await Task.sleep(for:.milliseconds(20)) }
         try Task.checkCancellation()
+        let identity = sessionIdentity
+        let conversationID = sessionConversationID
         let answer = try await account.answer(
             pc.localDescription?.sdp ?? offer.sdp, width: cursor.width, height: cursor.height,
             pairedLaunchAvailable: skydive_launch_available(), initialPrompt: initialPrompt,
-            memoryContext: SkydiveMemoryStore.shared.promptContextSection(forAccount: account.contextScopeKey),
+            memoryContext: {
+                guard let identity, account.sessionIdentity == identity else {
+                    throw GlideError(String(localized: "Skydive session changed.", bundle: .skydive, locale: .skydive))
+                }
+                return SkydiveMemoryStore.shared.promptContextSection(
+                    forAccount: identity.contextScopeKey, conversationID: conversationID
+                )
+            },
             mcpContext: SkydiveMCPClientStore.shared.promptInstructionsSection()
         )
         try Task.checkCancellation()
+        guard account.sessionIdentity == identity else {
+            throw GlideError(String(localized: "Skydive session changed.", bundle: .skydive, locale: .skydive))
+        }
         try await pc.setRemoteDescription(RTCSessionDescription(type:.answer,sdp:answer))
         for _ in 0..<750 where data.readyState != .open { try await Task.sleep(for:.milliseconds(20)) }
         try Task.checkCancellation()
         guard data.readyState == .open else { throw GlideError(String(localized: "Could not open Skydive’s command channel.", bundle: .skydive, locale: .skydive)) }
+        if sessionPendingNewConversation {
+            sessionPendingNewConversation = false
+            guard let identity, account.sessionIdentity == identity else {
+                throw GlideError(String(localized: "Skydive session changed.", bundle: .skydive, locale: .skydive))
+            }
+            guard let created = SkydiveMemoryStore.shared.prepareConversation(
+                accountKey: identity.contextScopeKey, forceNew: true
+            ) else {
+                throw GlideError(String(localized: "Could not create a new session window. Check Memory & context in Skydive.", bundle: .skydive, locale: .skydive))
+            }
+            sessionConversationID = created
+        }
         let parameters = screen.sender.parameters
         parameters.degradationPreference = NSNumber(value:RTCDegradationPreference.maintainResolution.rawValue)
         screen.sender.parameters = parameters
@@ -918,11 +973,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         lastFailureDetail = ""
         connected = true
         if let initialPrompt, !initialPrompt.isEmpty {
-            SkydiveMemoryStore.shared.record(
-                role: .user, text: initialPrompt, source: "initial", accountKey: account.contextScopeKey
-            )
+            recordMemory(role: .user, text: initialPrompt, source: "initial")
         }
-        resume(model, allowBackground: micMuted)
+        resume(model, allowBackground: allowBackground)
         try Task.checkCancellation()
         var renderer = SkydiveRenderer(width:cursor.width,height:cursor.height)
         let (signals,signal) = AsyncStream<Void>.makeStream(bufferingPolicy:.bufferingNewest(1))
@@ -1063,10 +1116,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         display(reply,arrival:arrival)
         ReplyInbox.shared.receive(SavedReply(id:UUID(),date:date,note:reply))
         if !Task.isCancelled {
-            SkydiveMemoryStore.shared.record(
-                role: .assistant, text: reply.text, source: "reply", date: date,
-                accountKey: usageAccount?.contextScopeKey
-            )
+            recordMemory(role: .assistant, text: reply.text, source: "reply", date: date)
         }
     }
 
@@ -1086,10 +1136,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private func finalizeAssistantTranscript(for responseID: String, completed: Bool) {
         pendingAssistantTranscriptOrder.removeAll { $0 == responseID }
         guard let entry = pendingAssistantTranscripts.removeValue(forKey: responseID), completed else { return }
-        SkydiveMemoryStore.shared.record(
-            role: .assistant, text: entry.text, source: "voice", date: entry.date,
-            accountKey: usageAccount?.contextScopeKey
-        )
+        recordMemory(role: .assistant, text: entry.text, source: "voice", date: entry.date)
     }
 
     private func receiveFastFeedback(_ feedback: FastFeedback, arrival: Double) {
@@ -1234,9 +1281,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             diagnostics.batch()
         case "conversation.item.input_audio_transcription.completed":
             if let transcript = event["transcript"] as? String, !transcript.isEmpty {
-                SkydiveMemoryStore.shared.record(
-                    role: .user, text: transcript, source: "voice", accountKey: usageAccount?.contextScopeKey
-                )
+                recordMemory(role: .user, text: transcript, source: "voice")
             }
             return
         case "response.audio_transcript.done", "response.output_audio_transcript.done":

@@ -44,6 +44,9 @@ struct GlideHome: View {
     @State private var showReply = false
     @State private var inbox = ReplyInbox.shared
     @State private var memory = SkydiveMemoryStore.shared
+    @State private var showingConversations = false
+    @State private var confirmNewConversation = false
+    @State private var conversationError = false
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var textSize
@@ -97,7 +100,7 @@ struct GlideHome: View {
     private func handleShortcut() {
         guard phase == .active, SkydiveLaunch.shared.consume() else { return }
         guard !live.active, reconnect == nil, !account.busy, !setup, !authorize,
-              !share, !inbox.presented, page == nil else { return }
+              !share, !inbox.presented, !showingConversations, page == nil else { return }
         if settings {
             settings = false
             problem = String(localized:"Settings closed. Tap Start session when you’re ready.", bundle: language.bundle(in: .main), locale: language.locale)
@@ -115,9 +118,13 @@ struct GlideHome: View {
     }
 
     private func startSession() {
-        guard reconnect == nil, !live.active, account.signedIn else { return }
+        guard reconnect == nil, !live.active, let accountIdentity = account.sessionIdentity else { return }
         problem = ""
         let tap = ProcessInfo.processInfo.systemUptime
+        let accountKey = accountIdentity.contextScopeKey
+        memory.syncAccount(accountKey)
+        let initialConversationID = memory.activeConversationID
+        let initialDeviceSessionID = model.deviceSessionID
         reconnect = Task { @MainActor in
             defer { reconnect = nil }
             do {
@@ -125,12 +132,19 @@ struct GlideHome: View {
                 let meter = Task { await account.usage() }
                 do { try await model.restorePhone() }
                 catch { meter.cancel(); throw error }
-                guard !Task.isCancelled, phase == .active, !model.backgrounded, account.signedIn else {
+                let acquiredDeviceSession = model.deviceSessionID != nil && model.deviceSessionID != initialDeviceSessionID
+                guard !Task.isCancelled, phase == .active, !model.backgrounded,
+                      account.sessionIdentity == accountIdentity, !live.active,
+                      memory.activeConversationID == initialConversationID else {
                     meter.cancel()
-                    if !model.closing { await model.stop() }
+                    if acquiredDeviceSession && !live.active && !model.closing { await model.stop() }
                     return
                 }
-                live.start(model,account,meter:meter,tappedAt:tap)
+                let conversationID = memory.prepareConversation(accountKey:accountKey)
+                if !live.start(model,account,meter:meter,tappedAt:tap,conversationID:conversationID) {
+                    meter.cancel()
+                    if acquiredDeviceSession && !model.closing { await model.stop() }
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 switch error as? GlideReconnectError {
@@ -189,20 +203,8 @@ struct GlideHome: View {
                     .animation(reduceMotion ? nil : .easeInOut(duration:0.2),value:subtitle)
                     .font(.body).lineSpacing(3).foregroundStyle(ink.opacity(0.73))
                     .frame(maxWidth:320).fixedSize(horizontal:false,vertical:true).padding(.top,12)
-                if account.signedIn && !live.active && reconnect == nil && memory.hasActiveMemory(forAccount:account.contextScopeKey) {
-                    let recentCount = memory.visibleTurns(forAccount:account.contextScopeKey).count
-                    Label {
-                        if memory.continuityEnabled && recentCount > 0 {
-                            Text(String(localized:"Memory active · \(recentCount) recent turns", bundle: language.bundle(in: .main), locale: language.locale))
-                        } else {
-                            Text(String(localized:"Long-term memory active", bundle: language.bundle(in: .main), locale: language.locale))
-                        }
-                    } icon: {
-                        Image(systemName:"brain")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.top,8)
+                if account.signedIn {
+                    conversationBar.padding(.top,8)
                 }
                 if live.note != nil && !live.quietInput {
                     Button(String(localized:"Read full message", bundle: language.bundle(in: .main), locale: language.locale)) {
@@ -328,10 +330,29 @@ struct GlideHome: View {
         }
         .onChange(of:live.note) { _, note in if note == nil { showReply = false } }
         .onChange(of:account.signedIn) { _, signedIn in
-            if !signedIn { inbox.presented = false; inbox.clear() }
+            if !signedIn {
+                inbox.presented = false
+                inbox.clear()
+                showingConversations = false
+            }
         }
         .onChange(of:account.contextScopeKey) { _, scopeKey in
             if let scopeKey { memory.syncAccount(scopeKey) }
+        }
+        .onChange(of:memory.activeConversationID) { _,_ in typedPrompt = "" }
+        .sheet(isPresented:$showingConversations) {
+            SkydiveConversationsSheet(memory:memory,account:account,live:live)
+                .environment(\.locale, language.locale)
+        }
+        .confirmationDialog("Start a new session window?",isPresented:$confirmNewConversation,titleVisibility:.visible) {
+            Button("New Session") { createConversation() }
+        } message: {
+            Text("This will stop the current live session and open a fresh conversation context.")
+        }
+        .alert("Couldn’t update sessions",isPresented:$conversationError) {
+            Button("OK",role:.cancel) {}
+        } message: {
+            Text("Check Memory & context in Settings and try again.")
         }
         .sheet(isPresented:$inbox.presented) { ReplyHistory(live:live,inbox:inbox) }
         .sheet(isPresented:$showReply) {
@@ -390,7 +411,12 @@ struct GlideHome: View {
             Text(String(localized:"When you tap Start or run the Start Skydive shortcut, your screen and microphone, including visible notifications, will stream to OpenAI. Sharing continues when you return here until you tap Pause or Stop.", bundle: language.bundle(in: .main), locale: language.locale))
         }
         .task {
-            GlideAccount.onSignOut = { try SkydiveMCPClientStore.shared.handleSignOut() }
+            GlideAccount.onSignOut = {
+                guard SkydiveMemoryStore.shared.clearAllConversations() else {
+                    throw GlideError(String(localized:"Couldn’t clear recent context. Unlock your iPhone and try again.", bundle: .skydive, locale: .skydive))
+                }
+                try SkydiveMCPClientStore.shared.handleSignOut()
+            }
             memory.syncAccount(account.contextScopeKey)
             mcp.attach(model:model,account:account,live:live)
         }
@@ -401,6 +427,54 @@ struct GlideHome: View {
             model.sceneChanged(isBackground:phase == .background, streamingAudio:live.streaming)
             if phase == .active { handleShortcut() }
         }
+    }
+
+    private var conversationBar: some View {
+        let conversation = memory.canAccessRecentTurns(forAccount:account.contextScopeKey) ? memory.activeConversation : nil
+        let title = conversation.map { SkydiveMemoryFormatter.displayTitle(for:$0) } ?? ""
+        let count = conversation?.turns.count ?? 0
+        return HStack(spacing:8) {
+            Button {
+                showingConversations = true
+            } label: {
+                HStack(spacing:7) {
+                    Image(systemName:"bubble.left.and.bubble.right")
+                    if title.isEmpty { Text("New Session") }
+                    else { Text(verbatim:title).lineLimit(1).privacySensitive() }
+                    if count > 0 {
+                        Text("· \(count)").monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Image(systemName:"chevron.up.chevron.down").font(.caption2)
+                }
+                .padding(.horizontal,12).frame(minHeight:44)
+                .background(.white.opacity(0.85),in:Capsule())
+            }
+            .accessibilityHint("Manage sessions")
+            Button {
+                if live.active { confirmNewConversation = true }
+                else { createConversation() }
+            } label: {
+                Label("New",systemImage:"square.and.pencil")
+                    .padding(.horizontal,12).frame(minHeight:44)
+                    .background(blue.opacity(0.10),in:Capsule())
+            }
+            .accessibilityLabel("New Session")
+        }
+        .font(.footnote.weight(.semibold))
+        .buttonStyle(.plain)
+        .foregroundStyle(blue)
+        .disabled(reconnect != nil)
+    }
+
+    private func createConversation() {
+        guard account.signedIn, reconnect == nil else { return }
+        let accountKey = account.contextScopeKey
+        memory.syncAccount(accountKey)
+        guard memory.createNewConversation(accountKey:accountKey) != nil else {
+            conversationError = true
+            return
+        }
+        live.stop()
     }
 
     private func submitTypedPrompt() {
@@ -491,7 +565,7 @@ private struct SkydiveSettings: View {
                     NavigationLink { SkydiveKeyboardSetup(sessionActive:live.active) } label: {
                         Label(String(localized:"Skydive Keyboard", bundle: language.bundle(in: .main), locale: language.locale),systemImage:"keyboard")
                     }
-                    NavigationLink { SkydiveMemorySettings(memory:memory,accountKey:account.contextScopeKey) } label: {
+                    NavigationLink { SkydiveMemorySettings(memory:memory,account:account,live:live) } label: {
                         HStack {
                             Label(String(localized:"Memory & context", bundle: language.bundle(in: .main), locale: language.locale),systemImage:"brain")
                             Spacer()
@@ -627,20 +701,8 @@ private struct SkydiveSettings: View {
             }
             .confirmationDialog(String(localized:"Sign out of Skydive?", bundle: language.bundle(in: .main), locale: language.locale),isPresented:$confirmSignOut,titleVisibility:.visible) {
                 Button(String(localized:"Sign out", bundle: language.bundle(in: .main), locale: language.locale),role:.destructive) {
-                    // Only block sign-out when loaded recent turns exist and cannot be cleared on disk;
-                    // corrupt/unreadable storage or empty turns must never trap sign-out.
-                    memory.load()
-                    if memory.isLoaded && (!memory.turns.isEmpty || memory.hasUnsavedChanges) {
-                        guard memory.clearRecentContext() else {
-                            logoutErrorMessage = String(localized:"Couldn’t clear recent context. Unlock your iPhone and try again.", bundle: language.bundle(in: .main), locale: language.locale)
-                            logoutError = true
-                            return
-                        }
-                    } else if memory.isLoaded {
-                        _ = memory.clearRecentContext()
-                    }
                     do {
-                        try account.logout { try SkydiveMCPClientStore.shared.handleSignOut() }
+                        try account.logout()
                         live.stop()
                         consent = false
                         dismiss()
@@ -660,19 +722,213 @@ private struct SkydiveSettings: View {
     }
 }
 
+private struct SkydiveConversationsSheet: View {
+    private enum Change {
+        case create, select(UUID), delete(UUID)
+    }
+
+    let memory: SkydiveMemoryStore
+    let account: GlideAccount
+    let live: GlideLive
+    @Environment(\.dismiss) private var dismiss
+    @State private var change: Change?
+    @State private var confirmChange = false
+    @State private var renaming: UUID?
+    @State private var titleDraft = ""
+    @State private var showRename = false
+    @State private var updateFailed = false
+
+    private var conversations: [SkydiveConversation] {
+        guard account.signedIn else { return [] }
+        return memory.visibleConversations(forAccount:account.contextScopeKey).sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if conversations.isEmpty {
+                        Text("No sessions yet").foregroundStyle(.secondary)
+                    }
+                    ForEach(conversations) { conversation in
+                        Button { request(.select(conversation.id)) } label: {
+                            row(conversation)
+                        }
+                        .buttonStyle(.plain)
+                        .swipeActions(allowsFullSwipe:false) {
+                            Button(role:.destructive) { request(.delete(conversation.id)) } label: {
+                                Label("Delete",systemImage:"trash")
+                            }
+                            Button { beginRename(conversation) } label: {
+                                Label("Rename",systemImage:"pencil")
+                            }.tint(.blue)
+                        }
+                        .contextMenu {
+                            Button { beginRename(conversation) } label: { Label("Rename",systemImage:"pencil") }
+                            Button(role:.destructive) { request(.delete(conversation.id)) } label: {
+                                Label("Delete",systemImage:"trash")
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("Long-term preferences in Settings → Memory & context are shared across all session windows. Each window keeps its own recent conversation history.")
+                }
+            }
+            .navigationTitle("Sessions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement:.primaryAction) {
+                    Button { request(.create) } label: { Label("New Session",systemImage:"plus") }
+                        .labelStyle(.iconOnly)
+                        .disabled(!account.signedIn)
+                }
+            }
+            .confirmationDialog(changeTitle,isPresented:$confirmChange,titleVisibility:.visible) {
+                switch change {
+                case .create:
+                    Button("New Session") { apply(.create) }
+                case .select(let id):
+                    Button("Switch") { apply(.select(id)) }
+                case .delete(let id):
+                    Button("Delete",role:.destructive) { apply(.delete(id)) }
+                case nil:
+                    EmptyView()
+                }
+            } message: {
+                switch change {
+                case .create:
+                    Text("This will stop the current live session and open a fresh conversation context.")
+                case .select:
+                    Text("This will stop the current live session and switch to the selected conversation.")
+                case .delete(let id):
+                    if live.active && id == memory.activeConversationID {
+                        Text("This will stop the current live session and permanently delete this conversation’s history.")
+                    } else {
+                        Text("This permanently deletes this conversation’s history.")
+                    }
+                case nil:
+                    EmptyView()
+                }
+            }
+            .alert("Rename Session",isPresented:$showRename) {
+                TextField("Session name",text:$titleDraft)
+                Button("Cancel",role:.cancel) {}
+                Button("Save") {
+                    guard account.signedIn, let renaming else { return }
+                    updateFailed = !memory.renameConversation(renaming,title:titleDraft,accountKey:account.contextScopeKey)
+                }
+            }
+            .alert("Couldn’t update sessions",isPresented:$updateFailed) {
+                Button("OK",role:.cancel) {}
+            } message: {
+                Text("Check Memory & context in Settings and try again.")
+            }
+            .task { memory.syncAccount(account.contextScopeKey) }
+            .onChange(of:account.signedIn) { _, signedIn in if !signedIn { dismiss() } }
+        }
+    }
+
+    private var changeTitle: LocalizedStringKey {
+        switch change {
+        case .create: "Start a new session window?"
+        case .select: "Switch session windows?"
+        case .delete: "Delete this session window?"
+        case nil: ""
+        }
+    }
+
+    private func row(_ conversation: SkydiveConversation) -> some View {
+        let title = SkydiveMemoryFormatter.displayTitle(for:conversation,maxChars:SkydiveMemoryFormatter.maxConversationTitleChars)
+        let selected = conversation.id == memory.activeConversationID
+        let preview = conversation.turns.last?.text.split(whereSeparator:\.isWhitespace).joined(separator:" ")
+        return HStack(spacing:12) {
+            Image(systemName:selected ? "checkmark.circle.fill" : "bubble.left.and.bubble.right")
+                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .frame(width:22)
+                .accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:4) {
+                if title.isEmpty { Text("New Session").font(.headline) }
+                else { Text(verbatim:title).font(.headline).lineLimit(1).privacySensitive() }
+                if let preview, !preview.isEmpty {
+                    Text(verbatim:preview).lineLimit(1).privacySensitive()
+                }
+                HStack {
+                    Text("\(conversation.turns.count) turns")
+                    Text(conversation.updatedAt,style:.relative)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth:.infinity,alignment:.leading)
+            .foregroundStyle(.primary)
+        }
+        .padding(.vertical,4)
+        .contentShape(Rectangle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func beginRename(_ conversation: SkydiveConversation) {
+        renaming = conversation.id
+        titleDraft = conversation.title
+        showRename = true
+    }
+
+    private func request(_ requested: Change) {
+        switch requested {
+        case .select(let id) where id == memory.activeConversationID:
+            dismiss()
+        case .delete:
+            change = requested
+            confirmChange = true
+        default:
+            if live.active {
+                change = requested
+                confirmChange = true
+            } else {
+                apply(requested)
+            }
+        }
+    }
+
+    private func apply(_ requested: Change) {
+        guard account.signedIn else { return }
+        let accountKey = account.contextScopeKey
+        switch requested {
+        case .create:
+            guard memory.createNewConversation(accountKey:accountKey) != nil else { updateFailed = true; return }
+            live.stop()
+            dismiss()
+        case .select(let id):
+            guard memory.selectConversation(id,accountKey:accountKey) else { updateFailed = true; return }
+            live.stop()
+            dismiss()
+        case .delete(let id):
+            let wasActive = memory.activeConversationID == id
+            guard memory.deleteConversation(id,accountKey:accountKey) else { updateFailed = true; return }
+            if wasActive { live.stop() }
+        }
+    }
+}
+
 private struct SkydiveMemorySettings: View {
     let memory: SkydiveMemoryStore
-    let accountKey: String?
+    let account: GlideAccount
+    let live: GlideLive
+    private var accountKey: String? { account.contextScopeKey }
+    @State private var showingConversations = false
     @State private var instructionsDraft: String
     @State private var quickNote = ""
     @State private var confirmClearRecent = false
+    @State private var pendingClearConversationID: UUID?
     @State private var confirmClearPreferences = false
     @State private var confirmResetStorage = false
     @FocusState private var editorFocused: Bool
 
-    init(memory: SkydiveMemoryStore, accountKey: String? = nil) {
+    init(memory: SkydiveMemoryStore, account: GlideAccount, live: GlideLive) {
         self.memory = memory
-        self.accountKey = accountKey
+        self.account = account
+        self.live = live
         _instructionsDraft = State(initialValue:memory.customInstructions)
     }
 
@@ -721,12 +977,20 @@ private struct SkydiveMemorySettings: View {
                     memory.removeTurns(at:offsets,accountKey:accountKey)
                 }
                 if !visibleTurns.isEmpty {
-                    Button("Clear recent context",role:.destructive) { confirmClearRecent = true }
+                    Button("Clear recent context",role:.destructive) {
+                        pendingClearConversationID = memory.activeConversationID
+                        confirmClearRecent = true
+                    }
+                }
+                if account.signedIn {
+                    Button { showingConversations = true } label: {
+                        Label("Manage sessions",systemImage:"bubble.left.and.bubble.right")
+                    }
                 }
             } header: {
                 Text("Session continuity")
             } footer: {
-                Text("When enabled, Skydive saves recent prompts and replies on this iPhone and shares them with OpenAI as background for new sessions, even after a restart. Turning it off pauses recording and sharing without deleting saved turns.")
+                Text("When enabled, Skydive saves prompts and replies in the current session window and shares only that window’s history with OpenAI when you start a live session. Turning it off pauses recording and sharing without deleting saved turns.")
             }
             Section {
                 ZStack(alignment:.topLeading) {
@@ -798,8 +1062,23 @@ private struct SkydiveMemorySettings: View {
                 }
             }
         }
+        .sheet(isPresented:$showingConversations) {
+            SkydiveConversationsSheet(memory:memory,account:account,live:live)
+        }
+        .onChange(of:memory.activeConversationID) { _,_ in
+            confirmClearRecent = false
+            pendingClearConversationID = nil
+        }
         .confirmationDialog("Clear recent context?",isPresented:$confirmClearRecent,titleVisibility:.visible) {
-            Button("Clear recent context",role:.destructive) { memory.clearRecentContext() }
+            Button("Clear recent context",role:.destructive) {
+                if let id = pendingClearConversationID {
+                    memory.clearRecentContext(conversationID:id,accountKey:accountKey)
+                }
+                pendingClearConversationID = nil
+            }
+            Button("Cancel",role:.cancel) { pendingClearConversationID = nil }
+        } message: {
+            Text("This clears only the current session window’s saved conversation history.")
         }
         .confirmationDialog("Clear long-term memory?",isPresented:$confirmClearPreferences,titleVisibility:.visible) {
             Button("Clear long-term memory",role:.destructive) {
@@ -1443,7 +1722,6 @@ private struct SkydiveMCPSettings: View {
                 }
             }
             Section {
-                Toggle("Require password on USB (127.0.0.1)",isOn:$mcp.requireUSBAuth)
                 HStack {
                     SecureField("Set custom password",text:$passwordInput)
                         .textInputAutocapitalization(.never)
@@ -1478,9 +1756,9 @@ private struct SkydiveMCPSettings: View {
                     Text(copiedNotice).font(.caption).foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Authentication (USB Direct / Password)")
+                Text("LAN / Wi-Fi Password")
             } footer: {
-                Text("Off = WDA-style plug-and-play over paired USB cable (127.0.0.1 only). Turn on to require your password over USB; LAN / Wi-Fi mode always requires your password.")
+                Text("USB connections (127.0.0.1) work directly without a password, just like WDA. The password below is only required when Allow LAN / Wi-Fi connections is enabled.")
             }
             Section("Available MCP Tools") {
                 Text("skydive_set_switch · Turn Skydive live switch ON / OFF directly")

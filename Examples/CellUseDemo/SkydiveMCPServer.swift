@@ -7,6 +7,7 @@ import Foundation
 import ImageIO
 import Network
 import Observation
+import PhoneProbeCore
 import Security
 #if canImport(UIKit)
 import UIKit
@@ -24,7 +25,7 @@ private final class MCPHTTPTransport: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "skydive.mcp.http.transport")
-    private let handler: @Sendable (MCPHTTPRequest) async -> MCPHTTPResponse
+    private let handler: @Sendable (MCPHTTPRequest, Bool) async -> MCPHTTPResponse
     private let onState: @Sendable (Bool, String) -> Void
 
     private var listener: NWListener?
@@ -35,7 +36,7 @@ private final class MCPHTTPTransport: @unchecked Sendable {
     private var connections: [UUID: ConnState] = [:]
 
     init(
-        handler: @escaping @Sendable (MCPHTTPRequest) async -> MCPHTTPResponse,
+        handler: @escaping @Sendable (MCPHTTPRequest, Bool) async -> MCPHTTPResponse,
         onState: @escaping @Sendable (Bool, String) -> Void
     ) {
         self.handler = handler
@@ -119,7 +120,11 @@ private final class MCPHTTPTransport: @unchecked Sendable {
                 }
             }
             newListener.newConnectionHandler = { [weak self] conn in
-                self?.acceptLocked(conn)
+                guard let self, self.listenerID == lid else {
+                    conn.cancel()
+                    return
+                }
+                self.acceptLocked(conn)
             }
             newListener.start(queue: queue)
         } catch {
@@ -145,6 +150,7 @@ private final class MCPHTTPTransport: @unchecked Sendable {
         retryWork?.cancel()
         retryWork = nil
         isListening = false
+        listenerID = UUID()
         listener?.cancel()
         listener = nil
         for state in connections.values {
@@ -171,6 +177,31 @@ private final class MCPHTTPTransport: @unchecked Sendable {
         conn.start(queue: queue)
     }
 
+    private func isLoopbackConnectionLocked(_ conn: NWConnection) -> Bool {
+        if desiredConfig?.allowLAN == false { return true }
+        // Both addresses must come from the accepted socket's effective path.
+        guard let path = conn.currentPath,
+              let remote = path.remoteEndpoint, let local = path.localEndpoint else { return false }
+        return Self.isLoopback(remote) && Self.isLoopback(local)
+    }
+
+    private static func isLoopback(_ endpoint: NWEndpoint) -> Bool {
+        guard case let .hostPort(host, _) = endpoint else { return false }
+        switch host {
+        case let .ipv4(address):
+            return address.rawValue.first == 127
+        case let .ipv6(address):
+            if address.isLoopback { return true }
+            let bytes = address.rawValue
+            return bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 255 &&
+                bytes[11] == 255 && bytes[12] == 127
+        case .name:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
     private func readLoopLocked(_ key: UUID) {
         guard let conn = connections[key]?.connection else { return }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
@@ -194,8 +225,9 @@ private final class MCPHTTPTransport: @unchecked Sendable {
                 state.handled = true
                 self.connections[key] = state
                 let requestHandler = self.handler
+                let isLoopbackPeer = self.isLoopbackConnectionLocked(state.connection)
                 Task { [weak self] in
-                    let response = await requestHandler(request)
+                    let response = await requestHandler(request, isLoopbackPeer)
                     guard let transport = self else { return }
                     transport.queue.async {
                         transport.sendAndCloseLocked(key, response: response)
@@ -284,7 +316,6 @@ private enum MCPTokenStore {
 final class SkydiveMCPServer {
     private static let enabledKey = "skydive.mcp.enabled"
     private static let allowLANKey = "skydive.mcp.allowLAN"
-    private static let requireUSBAuthKey = "skydive.mcp.requireUSBAuth"
     private static let portKey = "skydive.mcp.port"
 
     var enabled: Bool {
@@ -301,17 +332,7 @@ final class SkydiveMCPServer {
         }
     }
 
-    /// When false (default), physical USB loopback (127.0.0.1) works directly like WDA
-    /// without copying a Bearer token. LAN/Wi-Fi (`allowLAN == true`) ALWAYS requires the password.
-    var requireUSBAuth: Bool {
-        didSet {
-            UserDefaults.standard.set(requireUSBAuth, forKey: Self.requireUSBAuthKey)
-        }
-    }
-
-    var effectiveAuthRequired: Bool {
-        allowLAN || requireUSBAuth
-    }
+    var effectiveAuthRequired: Bool { allowLAN }
 
     var port: UInt16 {
         didSet {
@@ -333,6 +354,7 @@ final class SkydiveMCPServer {
     @ObservationIgnored private weak var account: GlideAccount?
     @ObservationIgnored private weak var live: GlideLive?
     @ObservationIgnored private var promptInFlight = false
+    @ObservationIgnored private var startingSession = false
     @ObservationIgnored private var foregroundObservers: [NSObjectProtocol] = []
 
     init() {
@@ -344,7 +366,6 @@ final class SkydiveMCPServer {
             self.enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
         }
         self.allowLAN = UserDefaults.standard.bool(forKey: Self.allowLANKey)
-        self.requireUSBAuth = UserDefaults.standard.bool(forKey: Self.requireUSBAuthKey)
         let savedPort = UserDefaults.standard.integer(forKey: Self.portKey)
         self.port = (1024...65535).contains(savedPort) ? UInt16(savedPort) : MCPProtocol.defaultPort
         self.token = MCPTokenStore.loadOrCreate()
@@ -414,11 +435,11 @@ final class SkydiveMCPServer {
         }
         if transport == nil {
             transport = MCPHTTPTransport(
-                handler: { [weak self] request in
+                handler: { [weak self] request, isLoopbackPeer in
                     guard let self else {
                         return MCPHTTPResponse.json(["error": "server_unavailable"], status: 503, reason: "Service Unavailable")
                     }
-                    return await self.handleHTTP(request)
+                    return await self.handleHTTP(request, isLoopback: isLoopbackPeer)
                 },
                 onState: { [weak self] isRunning, err in
                     Task { @MainActor [weak self] in
@@ -490,10 +511,10 @@ final class SkydiveMCPServer {
 
     // MARK: - HTTP -> MCP Routing
 
-    private func handleHTTP(_ request: MCPHTTPRequest) async -> MCPHTTPResponse {
+    private func handleHTTP(_ request: MCPHTTPRequest, isLoopback: Bool) async -> MCPHTTPResponse {
         requestCount += 1
         let expected = token
-        let requireAuth = effectiveAuthRequired
+        let requireAuth = !isLoopback
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.30.0"
         return await MCPRouter.handleHTTP(
             request,
@@ -573,13 +594,19 @@ final class SkydiveMCPServer {
         let appleKeyboards = CellUseRuntime.appleKeyboardsInfo()
         let memory = SkydiveMemoryStore.shared
         let remoteMCP = SkydiveMCPClientStore.shared
-        memory.syncAccount(account.contextScopeKey)
+        let accountKey = account.contextScopeKey
+        memory.syncAccount(accountKey)
+        let conversations = account.signedIn ? memory.visibleConversations(forAccount: accountKey) : []
+        let conversation = conversations.first { $0.id == memory.activeConversationID }
         var payload: [String: Any] = [
             "signedIn": account.signedIn,
             "remoteMCPEnabled": remoteMCP.enabled,
             "remoteMCPToolCount": remoteMCP.isReadyForLiveCalls ? remoteMCP.availableTools.count : 0,
             "memoryContinuityEnabled": memory.continuityEnabled,
-            "memoryTurnsCount": memory.visibleTurns(forAccount: account.contextScopeKey).count,
+            "memoryTurnsCount": memory.visibleTurns(forAccount: accountKey).count,
+            "activeConversationId": conversation.map { $0.id.uuidString as Any } ?? NSNull(),
+            "activeConversationTitle": conversation.map { SkydiveMemoryFormatter.displayTitle(for: $0) } ?? "",
+            "conversationCount": conversations.count,
             "hasLongTermMemory": !memory.customInstructions.isEmpty,
             "lastUsageError": account.lastUsageError,
             "lastConnectionError": account.lastConnectionError,
@@ -607,8 +634,8 @@ final class SkydiveMCPServer {
             ] as [String: Any],
             "mcpEndpoint": endpointURL,
             "mcpAllowLAN": allowLAN,
-            "mcpAuthRequired": effectiveAuthRequired,
-            "mcpRequireUSBAuth": requireUSBAuth,
+            "mcpAuthRequired": allowLAN,
+            "mcpUSBAuthRequired": false,
             "message": live.message,
             "latestNote": live.note?.text ?? "",
             "latestNoteKind": live.note?.kind.rawValue ?? "",
@@ -622,10 +649,16 @@ final class SkydiveMCPServer {
     }
 
     private func handleStartSession(args: MCPArguments) async -> MCPToolResult {
+        guard !promptInFlight else {
+            return .text("An MCP prompt is already running. Wait for it to finish before starting a session.", isError: true)
+        }
         let muteMic = args.bool("mute_mic") ?? true
         let initialPrompt = args.string("initial_prompt")?.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try await ensureLiveSession(muteMic: muteMic, initialPrompt: initialPrompt?.isEmpty == true ? nil : initialPrompt)
+            _ = try await ensureLiveSession(
+                muteMic: muteMic, initialPrompt: initialPrompt?.isEmpty == true ? nil : initialPrompt,
+                newConversation: args.bool("new_conversation") ?? false
+            )
             live?.noteUserActivity(source: "mcp")
             return buildStatusResult()
         } catch {
@@ -698,6 +731,9 @@ final class SkydiveMCPServer {
         guard !promptInFlight else {
             return .text("Another MCP prompt is already running. Wait for it to finish or call skydive_status.", isError: true)
         }
+        guard !startingSession else {
+            return .text("Skydive is already starting a live session. Wait for it to finish connecting.", isError: true)
+        }
         guard let model, let live else {
             return .text("Skydive controllers not attached yet.", isError: true)
         }
@@ -706,6 +742,7 @@ final class SkydiveMCPServer {
         let requestedWait = args.double("wait_seconds") ?? args.double("timeout_seconds") ?? 30
         let waitSeconds = waitForReply ? max(0, min(requestedWait, 150)) : 0
         let autoStart = args.bool("auto_start") ?? true
+        let newConversation = args.bool("new_conversation") ?? false
         let muteMic = args.bool("mute_mic") ?? true
         let includeScreenshot = args.bool("include_screenshot") ?? false
 
@@ -718,50 +755,50 @@ final class SkydiveMCPServer {
 
         let startUptime = ProcessInfo.processInfo.systemUptime
         let startNoteSeq = live.currentNoteSequence
-        let startInputs = live.inputs
+        let startInputs = live.active && !newConversation ? live.inputs : 0
         var sentViaInitialOffer = false
         var acceptedEventID = ""
+        let submittedIn: UUID
 
         do {
-            if !live.active {
-                guard autoStart else {
+            if !live.active || newConversation {
+                guard autoStart || newConversation else {
                     return .text("No active Skydive session and auto_start is false. Call skydive_start_session first.", isError: true)
                 }
                 // Start session with the prompt included directly in session.input.
-                try await ensureLiveSession(muteMic: muteMic, initialPrompt: prompt)
+                submittedIn = try await ensureLiveSession(muteMic: muteMic, initialPrompt: prompt, newConversation: newConversation)
                 live.noteUserActivity(source: "mcp")
                 sentViaInitialOffer = true
             } else {
+                submittedIn = live.generation
                 live.noteUserActivity(source: "mcp")
                 if live.paused {
                     live.setMicMuted(muteMic)
                     live.resume(model, allowBackground: true)
                 }
                 acceptedEventID = try await live.sendTextPrompt(prompt, ackTimeout: .seconds(8))
-                live.noteUserActivity(source: "mcp")
+                if live.generation == submittedIn { live.noteUserActivity(source: "mcp") }
             }
         } catch {
             return .text("Failed to submit prompt to Skydive: \(error.localizedDescription)", isError: true)
         }
 
+        let isReply: (GlideLive.CapturedNote) -> Bool = { note in
+            note.kind == "reply" || (note.kind == "help" && !note.isTransientNavigation)
+        }
+        var observed = live.promptResults(for: submittedIn, after: startNoteSeq)
         if waitSeconds > 0 {
             let deadline = ProcessInfo.processInfo.systemUptime + waitSeconds
             var firstReplyAt: Double?
             while ProcessInfo.processInfo.systemUptime < deadline {
-                if Task.isCancelled || !live.active { break }
-                let newNotes = live.notes(after: startNoteSeq)
-                // Ignore transient local navigation hints regardless of interface language.
-                let replyNotes = newNotes.filter { note in
-                    if note.kind == "reply" { return true }
-                    if note.kind == "help" { return !note.isTransientNavigation }
-                    return false
-                }
-                if !replyNotes.isEmpty && firstReplyAt == nil {
-                    firstReplyAt = ProcessInfo.processInfo.systemUptime
-                }
+                if Task.isCancelled || !live.active || live.generation != submittedIn { break }
+                observed = live.promptResults(for: submittedIn, after: startNoteSeq) ?? observed
                 let now = ProcessInfo.processInfo.systemUptime
+                if firstReplyAt == nil, observed?.notes.contains(where: isReply) == true {
+                    firstReplyAt = now
+                }
                 let idleFor = now - max(live.lastActivityAt, startUptime)
-                let actionsDone = live.inputs - startInputs
+                let actionsDone = (observed?.inputs ?? startInputs) - startInputs
                 // Settle quickly once a substantive reply arrived and no more actions occur.
                 if let firstReplyAt, (now - firstReplyAt) >= 2.0, idleFor >= 2.0, !live.actionInFlight {
                     break
@@ -775,14 +812,15 @@ final class SkydiveMCPServer {
         }
 
         let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1000)
-        let actionsExecuted = max(0, live.inputs - startInputs)
-        let collected = live.notes(after: startNoteSeq)
+        let sameSession = live.generation == submittedIn
+        // stop() captured the final notes before invalidating the submitted generation.
+        let results = live.promptResults(for: submittedIn, after: startNoteSeq) ?? observed
+        let actionsExecuted = max(0, (results?.inputs ?? startInputs) - startInputs)
+        let collected = results?.notes ?? []
         let isTransientHelp: (GlideLive.CapturedNote) -> Bool = { note in
             note.kind == "help" && note.isTransientNavigation
         }
-        let replies = collected
-            .filter { ($0.kind == "reply" || $0.kind == "help") && !isTransientHelp($0) }
-            .map { "[\($0.kind)] \($0.text)" }
+        let replies = collected.filter(isReply).map { "[\($0.kind)] \($0.text)" }
         let progress = collected
             .filter { $0.kind == "progress" || $0.kind == "done" || isTransientHelp($0) }
             .map { $0.text }
@@ -793,54 +831,98 @@ final class SkydiveMCPServer {
             "event_id": acceptedEventID,
             "elapsed_ms": elapsedMs,
             "actions_executed": actionsExecuted,
-            "session_active": live.active,
-            "session_connected": live.connected,
+            "session_active": sameSession && live.active,
+            "session_connected": sameSession && live.connected,
             "replies": replies,
             "progress": Array(progress.suffix(5)),
-            "status_message": live.message,
+            "status_message": sameSession ? live.message : "Skydive session ended or changed.",
         ]
         var content: [MCPContent] = [.text(encodeJSONString(summary))]
-        if includeScreenshot, let frame = model.latestFrame,
+        if sameSession, includeScreenshot, let frame = model.latestFrame,
            let encoded = encodeJPEG(frame.image, maxWidth: 720, quality: 0.72) {
             content.append(.image(base64: encoded.base64, mimeType: "image/jpeg"))
         }
         return MCPToolResult(content: content, isError: false)
     }
 
-    private func ensureLiveSession(muteMic: Bool, initialPrompt: String?) async throws {
+    private func ensureLiveSession(muteMic: Bool, initialPrompt: String?, newConversation: Bool) async throws -> UUID {
         guard let model, let account, let live else {
             throw GlideError("Skydive is not ready.")
         }
         account.restoreIfNeeded()
-        guard account.signedIn else {
+        guard let accountIdentity = account.sessionIdentity else {
             throw GlideError("Sign in to ChatGPT inside Skydive first.")
         }
-        if !live.active {
+        guard !startingSession else { throw GlideError("Skydive is already starting a live session.") }
+        startingSession = true
+        defer { startingSession = false }
+        if !live.active || newConversation {
+            let handoffGeneration = live.generation
+            let initialDeviceSessionID = model.deviceSessionID
+            let hadSessionBefore = initialDeviceSessionID != nil
+            let reusable = hadSessionBefore && !model.closing && model.latestFrame.map { frame in
+                frame.glideGeometry != nil &&
+                    (live.active || (0...1.5).contains(-frame.metadata.receivedAt.timeIntervalSinceNow))
+            } == true
+            if !reusable && model.backgrounded {
+                throw GlideError("Open Skydive on the iPhone to restore phone control before starting a session.")
+            }
+            let accountKey = accountIdentity.contextScopeKey
+            let memory = SkydiveMemoryStore.shared
+            memory.syncAccount(accountKey)
+            let initialConversationID = memory.activeConversationID
+
             let tap = ProcessInfo.processInfo.systemUptime
             let meter = Task { await account.usage() }
             do {
-                try await model.restorePhone()
+                if !reusable {
+                    do { try await model.restorePhone() }
+                    catch {
+                        try Task.checkCancellation()
+                        throw GlideError("Could not connect to iPhone control (ensure LocalDevVPN is connected and iPhone is unlocked).")
+                    }
+                }
+                let inputDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+                while !model.inputReady && ContinuousClock.now < inputDeadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                try Task.checkCancellation()
+                guard account.sessionIdentity == accountIdentity else {
+                    throw GlideError("The signed-in account changed while connecting. Start the session again.")
+                }
+                guard live.generation == handoffGeneration, newConversation || !live.active else {
+                    throw GlideError("Another Skydive session started or ended while connecting. Check skydive_status before resubmitting.")
+                }
+                guard model.canArmControlDemo(allowBackground: true), model.latestFrame?.glideGeometry != nil else {
+                    throw GlideError("iPhone screen or touch control is not ready. Make sure the iPhone is unlocked and its local VPN is connected.")
+                }
+                guard memory.activeConversationID == initialConversationID else {
+                    throw GlideError("The active session window changed while connecting. Check Skydive and try again.")
+                }
+                if newConversation && !memory.canCreateConversation(forAccount: accountKey) {
+                    throw GlideError("Could not create a new session window. Check Memory & context in Skydive.")
+                }
+                let conversationID = newConversation ? nil : memory.prepareConversation(accountKey: accountKey, forceNew: false)
+                if live.active { live.stop(keepPhoneControl: true) }
+                guard live.start(model, account, meter: meter, tappedAt: tap, conversationID: conversationID,
+                                 pendingNewConversation: newConversation,
+                                 muteMic: muteMic, initialPrompt: initialPrompt, allowBackground: true) else {
+                    throw GlideError("Skydive could not start the live session.")
+                }
             } catch {
                 meter.cancel()
-                throw GlideError("Could not connect to iPhone control (ensure LocalDevVPN is connected and iPhone is unlocked).")
+                let acquiredDeviceSession = model.deviceSessionID != nil && model.deviceSessionID != initialDeviceSessionID
+                if acquiredDeviceSession && !live.active && !model.closing { await model.stop() }
+                throw error
             }
-            // Wait briefly for the HID touch/input channel to report ready so OpenAI never
-            // receives a live session whose first taps/launches all fail with inputUnavailable.
-            let inputDeadline = ProcessInfo.processInfo.systemUptime + 4.0
-            while !model.inputReady && ProcessInfo.processInfo.systemUptime < inputDeadline {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard model.inputReady else {
-                meter.cancel()
-                throw GlideError("iPhone touch/HID channel is not ready (ensure LocalDevVPN is connected and iPhone is unlocked).")
-            }
-            live.start(model, account, meter: meter, tappedAt: tap, muteMic: muteMic, initialPrompt: initialPrompt)
         }
+        let generation = live.generation
         let ready = await live.waitUntilSessionReady(timeout: .seconds(18))
-        guard ready else {
+        guard ready, live.generation == generation, account.sessionIdentity == accountIdentity else {
             let reason = live.message.isEmpty ? "Skydive did not finish connecting (session.created timeout)." : live.message
             throw GlideError(reason)
         }
+        return generation
     }
 
     // MARK: - Helpers

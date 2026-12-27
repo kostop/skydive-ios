@@ -73,6 +73,20 @@ import Testing
 
     let authHeaders = ["authorization": "Bearer \(token)"]
 
+    // The USB bridge probes liveness before initialization, without a password on loopback.
+    let pingResp = await MCPRouter.handleHTTP(
+        MCPHTTPRequest(method: "POST", path: "/mcp", headers: [:], body: Data(#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#.utf8)),
+        expectedToken: token,
+        requireAuth: false,
+        sessionID: sid,
+        callTool: { _, _ in .text("unused") }
+    )
+    #expect(pingResp.status == 200)
+    let ping = try #require(try JSONSerialization.jsonObject(with: pingResp.body) as? [String: Any])
+    #expect(ping["jsonrpc"] as? String == "2.0")
+    #expect(ping["id"] as? Int == 0)
+    #expect((ping["result"] as? [String: Any])?.isEmpty == true)
+
     // initialize
     let initResp = await MCPRouter.handleHTTP(
         MCPHTTPRequest(
@@ -129,6 +143,14 @@ import Testing
     #expect(names.contains("skydive_start_session"))
     #expect(names.contains("skydive_stop_session"))
     #expect(names.contains("skydive_screenshot"))
+    for name in ["skydive_start_session", "skydive_send_prompt"] {
+        let tool = try #require(tools.first { $0["name"] as? String == name })
+        let schema = try #require(tool["inputSchema"] as? [String: Any])
+        let properties = try #require(schema["properties"] as? [String: Any])
+        let newConversation = try #require(properties["new_conversation"] as? [String: Any])
+        #expect(newConversation["type"] as? String == "boolean")
+        #expect(!((schema["required"] as? [String]) ?? []).contains("new_conversation"))
+    }
 
     // tools/call dispatches arguments and returns text + image blocks
     let callBody = Data(#"{"jsonrpc":"2.0","id":"req-9","method":"tools/call","params":{"name":"skydive_send_prompt","arguments":{"prompt":"打开微信","wait_seconds":10}}}"#.utf8)

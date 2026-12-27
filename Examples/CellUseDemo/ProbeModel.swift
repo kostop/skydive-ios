@@ -152,8 +152,11 @@ final class ProbeModel {
                                                 .tap(x: point.x, y: point.y), .finish])
         armRuntime(session: session, agent: agent, provider: "ScriptedPhoneAgent.tapWaitTapFinish", demo: "calculator")
     }
-    var canArmControlDemo: Bool {
-        !extendedRun && agentRun == nil && hasSession && inputReady && !backgrounded && !evidence.ended &&
+    var canArmControlDemo: Bool { canArmControlDemo(allowBackground: false) }
+
+    func canArmControlDemo(allowBackground: Bool) -> Bool {
+        !extendedRun && agentRun == nil && hasSession && !closing && inputReady &&
+        (allowBackground || !backgrounded) && !evidence.ended &&
         !selectedGate.attempted && !selectedGate.armed && sequenceGate.stage == .idle
     }
     var glideStatus = ""
@@ -287,6 +290,7 @@ final class ProbeModel {
     @ObservationIgnored private var calculatorArmed = false
 
     var hasSession: Bool { session != nil }
+    var deviceSessionID: DeviceSession.ID? { session?.id }
     var canStart: Bool { initialized && !pairing && !connecting && !closing && !hasSession && !applyingRoute && !continuedWork.pending }
 
     var canStartExtended: Bool {

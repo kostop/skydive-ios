@@ -308,6 +308,11 @@ public enum MCPRouter {
                             "description": "Automatically connect the phone and start a Skydive live session if none is active. Default true.",
                             "default": true,
                         ],
+                        "new_conversation": [
+                            "type": "boolean",
+                            "description": "Stop the current live session if needed and start a fresh session window before sending this prompt, even if auto_start is false. Default false.",
+                            "default": false,
+                        ],
                         "mute_mic": [
                             "type": "boolean",
                             "description": "Keep the iPhone microphone muted when auto-starting a text-driven session so room noise does not interfere. Default true.",
@@ -389,6 +394,11 @@ public enum MCPRouter {
                         "initial_prompt": [
                             "type": "string",
                             "description": "Optional initial text instruction included in the session offer.",
+                        ],
+                        "new_conversation": [
+                            "type": "boolean",
+                            "description": "Stop the current live session if needed and start in a fresh session window. Default false.",
+                            "default": false,
                         ],
                     ],
                 ],

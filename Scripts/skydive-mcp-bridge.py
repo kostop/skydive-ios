@@ -18,7 +18,7 @@ Features in `--usb` mode:
 
 Examples:
   # Over USB cable (recommended: Loopback-Only 127.0.0.1 mode, no LAN exposure):
-  SKYDIVE_MCP_TOKEN=<token> python3 Scripts/skydive-mcp-bridge.py --usb
+  python3 Scripts/skydive-mcp-bridge.py --usb
 
   # Over Wi-Fi / LAN / Tailscale:
   SKYDIVE_MCP_TOKEN=<token> python3 Scripts/skydive-mcp-bridge.py \
@@ -119,7 +119,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--password",
         default="",
-        help="Optional custom MCP password set in Skydive -> Settings -> MCP Server (or $SKYDIVE_MCP_PASSWORD). Not required for default USB loopback mode.",
+        help="MCP password from Skydive -> Settings -> MCP Server (or $SKYDIVE_MCP_PASSWORD). Only required for LAN / Wi-Fi connections.",
     )
     p.add_argument(
         "--token",
@@ -249,6 +249,7 @@ async def _usb_launch_or_kill_skydive(
     bundle_id: str,
     *,
     kill: bool,
+    deadline: float,
     kill_existing: bool = False,
 ) -> bool:
     """Wakes/launches or terminates Skydive over USB CoreDevice RSD (never uses WDA)."""
@@ -259,7 +260,7 @@ async def _usb_launch_or_kill_skydive(
 
     tunnel = UserspaceRsdTunnel(serial=udid or None)
     try:
-        rsd = await asyncio.wait_for(tunnel.aopen(), timeout=20.0)
+        rsd = await asyncio.wait_for(tunnel.aopen(), timeout=min(20.0, _usb_time_left(deadline)))
         if kill:
             async with DvtProvider(rsd) as dvt:
                 async with ProcessControl(dvt) as control:
@@ -279,9 +280,76 @@ async def _usb_launch_or_kill_skydive(
             pass
 
 
+class _USBConnectError(RuntimeError):
+    """No request bytes were sent to Skydive."""
+
+
+class _USBPortClosedError(_USBConnectError):
+    """Confirmed pre-send port refusal on a connected USB iPhone."""
+
+
+class _USBRequestOutcomeUnknown(RuntimeError):
+    """A submitted request must not be replayed over USB or Wi-Fi."""
+
+
+class _USBDeadlineExceeded(TimeoutError):
+    """The overall USB budget elapsed before starting another operation."""
+
+
+def _usb_time_left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _USBDeadlineExceeded("Skydive USB recovery deadline elapsed")
+    return remaining
+
+
+async def _usb_bounded(deadline: float, operation, /, *args, **kwargs):
+    remaining = _usb_time_left(deadline)
+    task = asyncio.create_task(operation(*args, **kwargs))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=remaining)
+        if done:
+            return task.result()
+        raise _USBDeadlineExceeded("Skydive USB recovery deadline elapsed")
+    finally:
+        if not task.done():
+            # Cancellation still closes the tunnel, but a slow close must not
+            # extend the MCP request's deadline.
+            task.cancel()
+            task.add_done_callback(lambda finished: None if finished.cancelled() else finished.exception())
+
+
+_USB_PING = b'{"jsonrpc":"2.0","id":0,"method":"ping"}'
+_FAST_RPC_METHODS = frozenset({"initialize", "notifications/initialized", "tools/list", "ping"})
+_FAST_TOOLS = frozenset({
+    "skydive_status", "skydive_get_replies", "skydive_screenshot",
+    "skydive_pause", "skydive_resume", "skydive_set_settings",
+})
+
+
+def _is_fast_request(obj: Any) -> bool:
+    method = obj.get("method") if isinstance(obj, dict) else None
+    if method == "tools/call":
+        name, _ = _inspect_switch_call(obj)
+        return name in _FAST_TOOLS
+    return isinstance(method, str) and method in _FAST_RPC_METHODS
+
+
 async def _raw_usb_post(target: Any, port: int, token: str, payload: bytes, timeout: float) -> tuple[int, bytes]:
-    sock = await target.connect(port)
-    sock.settimeout(timeout)
+    deadline = time.monotonic() + timeout
+    try:
+        sock = await asyncio.wait_for(target.connect(port), timeout=min(timeout, 2.0))
+    except Exception as exc:
+        if isinstance(exc, ConnectionRefusedError) or type(exc).__name__ == "ConnectionFailedError":
+            raise _USBPortClosedError(str(exc) or f"USB port {port} refused connection") from exc
+        raise _USBConnectError(str(exc) or "USB connection timed out") from exc
+
+    def set_remaining_timeout() -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for Skydive over USB")
+        sock.settimeout(remaining)
+
     try:
         auth_headers = (
             f"Authorization: Bearer {token}\r\nX-Skydive-Password: {token}\r\n"
@@ -297,9 +365,14 @@ async def _raw_usb_post(target: Any, port: int, token: str, payload: bytes, time
             f"Content-Length: {len(payload)}\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("utf-8") + payload
+        try:
+            set_remaining_timeout()
+        except TimeoutError as exc:
+            raise _USBConnectError(str(exc)) from exc
         sock.sendall(req)
         chunks = []
         while True:
+            set_remaining_timeout()
             chunk = sock.recv(65536)
             if not chunk:
                 break
@@ -310,14 +383,16 @@ async def _raw_usb_post(target: Any, port: int, token: str, payload: bytes, time
 
 
 class _USBBridgeCache:
-    """In-memory cache for USB device handle and Skydive bundle ID (no secrets persisted)."""
+    """In-memory USB device, bundle ID, and recent MCP responsiveness."""
 
     def __init__(self) -> None:
         self.device: Any = None
         self.bundle_by_serial: dict[str, str] = {}
+        self.last_ok_monotonic: float | None = None
 
     def invalidate_device(self) -> None:
         self.device = None
+        self.last_ok_monotonic = None
 
 
 async def _http_post_usb(
@@ -325,103 +400,155 @@ async def _http_post_usb(
     udid: str,
     token: str,
     payload: bytes,
-    timeout: float,
+    deadline: float,
     *,
     bundle_id: str = "",
     auto_wake: bool = True,
     parsed_obj: Any = None,
     cache: _USBBridgeCache | None = None,
 ) -> tuple[int, bytes]:
-    used_cached_dev = False
-    if cache is not None and cache.device is not None:
-        target = cache.device
-        used_cached_dev = True
-    else:
+    if cache is None:
+        cache = _USBBridgeCache()
+    used_cached_dev = cache.device is not None
+    target = cache.device
+    if target is None:
         try:
-            target = await _find_usb_device(udid)
+            target = await _usb_bounded(deadline, _find_usb_device, udid)
         except ImportError as exc:
             raise RuntimeError("USB mode requires pymobiledevice3 (pip install pymobiledevice3)") from exc
-        if cache is not None:
+        cache.device = target
+
+    async def post(data: bytes, request_deadline: float) -> tuple[int, bytes]:
+        nonlocal target, used_cached_dev
+        try:
+            status, body = await _raw_usb_post(target, port, token, data, _usb_time_left(request_deadline))
+        except _USBConnectError:
+            cache.invalidate_device()
+            if not used_cached_dev:
+                raise
+            # Replugging can stale the cached handle. Refresh only if no bytes
+            # could have reached the app, never after a response timeout.
+            used_cached_dev = False
+            try:
+                target = await _usb_bounded(request_deadline, _find_usb_device, udid)
+            except Exception as exc:
+                raise _USBConnectError(str(exc)) from exc
             cache.device = target
+            try:
+                status, body = await _raw_usb_post(target, port, token, data, _usb_time_left(request_deadline))
+            except _USBConnectError:
+                cache.invalidate_device()
+                raise
+        except Exception:
+            cache.last_ok_monotonic = None
+            raise
+        if status in (200, 202, 401):
+            cache.last_ok_monotonic = time.monotonic()
+        return status, body
+
+    async def app_identity() -> tuple[str, str]:
+        serial = getattr(target, "serial", "")
+        bid = bundle_id.strip() or cache.bundle_by_serial.get(serial, "")
+        if not bid:
+            bid = await _usb_bounded(deadline, _discover_skydive_bundle_id, serial, bundle_id)
+            if serial:
+                cache.bundle_by_serial[serial] = bid
+        return serial, bid
+
+    async def ping(probe_deadline: float) -> None:
+        status, _ = await post(_USB_PING, min(probe_deadline, time.monotonic() + 2.0))
+        if status not in (200, 401):
+            raise RuntimeError(f"USB MCP ping returned HTTP {status}")
+
+    async def wake(first_err: Exception) -> None:
+        serial, bid = await app_identity()
+        last_exc = first_err
+        # A backgrounded app can accept TCP but not answer HTTP. Probe only with
+        # ping during warm wake and cold restart, never with the original call.
+        for kill_existing, wait_window, poll_step in ((False, 1.2, 0.25), (True, 6.0, 0.30)):
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            # Don't let a stalled warm launch eat the cold-restart budget.
+            phase_deadline = deadline if kill_existing else now + min(6.0, (deadline - now) / 2)
+            try:
+                await _usb_bounded(phase_deadline, _usb_launch_or_kill_skydive, serial, bid,
+                                   kill=False, deadline=phase_deadline, kill_existing=kill_existing)
+            except Exception as exc:
+                last_exc = exc
+                continue
+            poll_deadline = min(phase_deadline, time.monotonic() + wait_window)
+            while time.monotonic() < poll_deadline:
+                await asyncio.sleep(min(poll_step, poll_deadline - time.monotonic()))
+                try:
+                    await ping(poll_deadline)
+                    return
+                except Exception as exc:
+                    last_exc = exc
+        raise RuntimeError(
+            f"Woke Skydive ({bid}) over USB (including cold restart), but MCP port {port} did not become ready: {last_exc}"
+        ) from last_exc
 
     is_off, wants_close = _is_turn_off_call(parsed_obj)
-    try:
-        status, body = await _raw_usb_post(target, port, token, payload, timeout)
-    except Exception as first_err:
-        # If the cached usbmuxd device handle went stale (e.g. cable replug), refresh once.
-        if used_cached_dev and cache is not None:
-            cache.invalidate_device()
-            try:
-                target = await _find_usb_device(udid)
-                cache.device = target
-                status, body = await _raw_usb_post(target, port, token, payload, timeout)
-                first_err = None  # type: ignore[assignment]
-            except Exception as refreshed_err:
-                first_err = refreshed_err
-
-        if first_err is not None:
-            if is_off:
-                # Already asleep/closed: succeed cleanly without waking Skydive.
-                req_id = parsed_obj.get("id") if isinstance(parsed_obj, dict) else None
-                msg = "Skydive is already off / asleep (MCP port not listening)."
-                return 200, json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {"content": [{"type": "text", "text": msg}], "isError": False},
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-
-            if not auto_wake:
-                raise first_err
-
-            # Fast 2-phase USB CoreDevice wake (never WDA):
-            # Phase 1 (1.2s): warm wake (instant when iOS re-binds NWListener on foreground).
-            # Phase 2 (6.0s): cold restart (kill_existing=True) if iOS reclaimed the stale socket.
-            serial = getattr(target, "serial", "")
-            bid = bundle_id.strip() or (cache.bundle_by_serial.get(serial, "") if cache else "")
-            if not bid:
-                bid = await _discover_skydive_bundle_id(serial, bundle_id)
-                if cache is not None and serial:
-                    cache.bundle_by_serial[serial] = bid
-
-            last_exc: Exception = first_err
-            recovered = False
-            for kill_existing, wait_window, poll_step in ((False, 1.2, 0.25), (True, 6.0, 0.30)):
-                await _usb_launch_or_kill_skydive(
-                    serial, bid, kill=False, kill_existing=kill_existing
-                )
-                deadline = time.monotonic() + wait_window
-                while time.monotonic() < deadline:
-                    await asyncio.sleep(poll_step)
-                    try:
-                        status, body = await _raw_usb_post(target, port, token, payload, timeout)
-                        recovered = True
-                        break
-                    except Exception as exc:
-                        last_exc = exc
-                if recovered:
-                    break
-            if not recovered:
-                raise RuntimeError(
-                    f"Woke Skydive ({bid}) over USB (including cold restart), but MCP port {port} did not become ready: {last_exc}"
-                ) from last_exc
-
-    if is_off and wants_close and status == 200:
+    if is_off:
         try:
-            serial = getattr(target, "serial", "")
-            bid = bundle_id.strip() or (cache.bundle_by_serial.get(serial, "") if cache else "")
-            if not bid:
-                bid = await _discover_skydive_bundle_id(serial, bundle_id)
-                if cache is not None and serial:
-                    cache.bundle_by_serial[serial] = bid
-            await asyncio.sleep(0.35)
-            await _usb_launch_or_kill_skydive(serial, bid, kill=True)
-        except Exception:
-            pass
+            status, body = await post(payload, min(deadline, time.monotonic() + 3.0))
+        except _USBPortClosedError:
+            # Confirmed pre-send port refusal on a connected iPhone: app is already off / asleep.
+            req_id = parsed_obj.get("id")
+            msg = "Skydive is already off / asleep (MCP port not listening)."
+            return 200, json.dumps({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": msg}], "isError": False},
+            }, ensure_ascii=False).encode("utf-8")
+        except (_USBConnectError, _USBDeadlineExceeded):
+            raise
+        except Exception as exc:
+            raise _USBRequestOutcomeUnknown(
+                f"No response to USB stop request; Skydive may have received it: {exc}"
+            ) from exc
+        if wants_close and status == 200:
+            try:
+                serial, bid = await app_identity()
+                await asyncio.sleep(min(0.35, _usb_time_left(deadline)))
+                await _usb_bounded(deadline, _usb_launch_or_kill_skydive, serial, bid, kill=True, deadline=deadline)
+                cache.last_ok_monotonic = None
+            except Exception:
+                pass
+        return status, body
 
-    return status, body
+    if _is_fast_request(parsed_obj):
+        if auto_wake:
+            try:
+                return await post(payload, min(deadline, time.monotonic() + 3.0))
+            except Exception as exc:
+                await wake(exc)
+        return await post(payload, deadline)
+
+    if auto_wake:
+        try:
+            await ping(deadline)
+        except Exception as exc:
+            await wake(exc)
+
+    async def submit() -> tuple[int, bytes]:
+        try:
+            return await post(payload, deadline)
+        except (_USBConnectError, _USBDeadlineExceeded):
+            raise
+        except Exception as exc:
+            raise _USBRequestOutcomeUnknown(
+                f"No response to USB request; Skydive may have received it: {exc}"
+            ) from exc
+
+    try:
+        return await submit()
+    except _USBConnectError as exc:
+        if not auto_wake:
+            raise
+        await wake(exc)
+        return await submit()
 
 
 async def _dispatch_request(
@@ -440,35 +567,26 @@ async def _dispatch_request(
 ) -> tuple[int, bytes]:
     if mode == "url":
         return _http_post_url(fallback_url, token, payload, timeout)
-    if mode == "usb":
-        return await _http_post_usb(
-            port,
-            udid,
-            token,
-            payload,
-            timeout,
-            bundle_id=bundle_id,
-            auto_wake=auto_wake,
-            parsed_obj=parsed_obj,
-            cache=cache,
-        )
-    # Auto mode: prefer USB when plugged in, seamlessly fall back to configured Wi-Fi/LAN URL.
+    # Mount/control calls must finish well before the MCP client's mount timeout.
+    deadline = time.monotonic() + (min(timeout, 22.0) if _is_fast_request(parsed_obj) else timeout)
     try:
         return await _http_post_usb(
             port,
             udid,
             token,
             payload,
-            timeout,
+            deadline,
             bundle_id=bundle_id,
             auto_wake=auto_wake,
             parsed_obj=parsed_obj,
             cache=cache,
         )
-    except Exception as usb_err:
-        if fallback_url:
-            return _http_post_url(fallback_url, token, payload, timeout)
-        raise usb_err
+    except _USBRequestOutcomeUnknown:
+        raise
+    except Exception:
+        if mode == "auto" and fallback_url:
+            return _http_post_url(fallback_url, token, payload, _usb_time_left(deadline))
+        raise
 
 
 async def _run_doctor(args: argparse.Namespace) -> int:
@@ -564,6 +682,126 @@ def _self_test() -> None:
     assert _is_turn_off_call({"method": "tools/call", "params": {"name": "skydive_set_switch", "arguments": {"enabled": False, "close_app": True}}}) == (True, True)
     assert _is_turn_off_call({"method": "tools/call", "params": {"name": "skydive_set_switch", "arguments": {"enabled": True}}}) == (False, False)
     assert _is_turn_off_call({"method": "tools/call", "params": {"name": "skydive_stop_session", "arguments": {}}}) == (True, False)
+
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    module = sys.modules[__name__]
+
+    async def check_usb() -> None:
+        probe = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        prompt = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": {"name": "skydive_send_prompt", "arguments": {"prompt": "Synthetic prompt"}}}
+        probe_bytes = json.dumps(probe).encode()
+        prompt_bytes = json.dumps(prompt).encode()
+        cache = _USBBridgeCache()
+        cache.device = SimpleNamespace(serial="")
+        clock = 100.0
+
+        async def advance_clock(delay: float) -> None:
+            nonlocal clock
+            clock += delay
+
+        async def dispatch(obj, payload, bundle_id="com.example.skydive"):
+            return await _dispatch_request(mode="auto", fallback_url="http://192.0.2.10:47892/mcp",
+                                           port=47892, udid="", token="", payload=payload, timeout=160,
+                                           bundle_id=bundle_id, auto_wake=True, parsed_obj=obj, cache=cache)
+
+        async def post_probe(target, port, token, data, timeout):
+            if launch.await_count == 0 and data == probe_bytes:
+                await advance_clock(timeout)
+                raise TimeoutError("suspended")
+            return (401 if data == _USB_PING else 200), b"{}"
+
+        async def post_prompt(target, port, token, data, timeout):
+            if data == _USB_PING:
+                if launch.await_count == 0 or not launch.call_args.kwargs["kill_existing"]:
+                    await advance_clock(timeout)
+                    raise TimeoutError("suspended")
+                return 200, b"{}"
+            raise TimeoutError("app accepted the prompt but did not reply")
+
+        launch = AsyncMock()
+        raw = AsyncMock(side_effect=post_probe)
+        with (
+            patch.object(module, "time", SimpleNamespace(monotonic=lambda: clock)),
+            patch.object(asyncio, "sleep", side_effect=advance_clock),
+            patch.object(module, "_raw_usb_post", raw),
+            patch.object(module, "_usb_launch_or_kill_skydive", launch),
+            patch.object(module, "_find_usb_device", AsyncMock(return_value=cache.device)),
+            patch.object(module, "_discover_skydive_bundle_id", AsyncMock(return_value="com.example.skydive")) as discover,
+            patch.object(module, "_http_post_url") as wifi,
+        ):
+            status, _ = await dispatch(probe, probe_bytes)
+            assert status == 200 and cache.last_ok_monotonic == clock
+            assert [call.args[-2] for call in raw.call_args_list] == [probe_bytes, _USB_PING, probe_bytes]
+            assert raw.call_args_list[0].args[-1] == 3.0
+            assert 0 < raw.call_args_list[1].args[-1] <= 2.0
+            assert raw.call_args.args[-1] == 122.0 - clock
+            assert [call.kwargs["kill_existing"] for call in launch.call_args_list] == [False]
+
+            # Even a just-observed response doesn't replace the prompt liveness probe.
+            raw.reset_mock()
+            launch.reset_mock()
+            raw.side_effect = post_prompt
+            try:
+                await dispatch(prompt, prompt_bytes)
+            except _USBRequestOutcomeUnknown:
+                pass
+            else:
+                raise AssertionError("An unanswered prompt should report an unknown outcome")
+            assert [call.args[-2] for call in raw.call_args_list] == [_USB_PING, _USB_PING, _USB_PING, prompt_bytes]
+            assert raw.call_args_list[0].args[-1] == 2.0
+            assert [call.kwargs["kill_existing"] for call in launch.call_args_list] == [False, True]
+            wifi.assert_not_called()
+
+            # A refusal before sending can wake and retry, even after ping succeeded.
+            raw.reset_mock(side_effect=True)
+            launch.reset_mock()
+            raw.side_effect = [(200, b"{}"), _USBConnectError("asleep"), _USBConnectError("asleep"),
+                               (200, b"{}"), (202, b"")]
+            status, _ = await dispatch(prompt, prompt_bytes)
+            assert status == 202 and cache.last_ok_monotonic == clock
+            assert [call.args[-2] for call in raw.call_args_list] == [
+                _USB_PING, prompt_bytes, prompt_bytes, _USB_PING, prompt_bytes,
+            ]
+            assert [call.kwargs["kill_existing"] for call in launch.call_args_list] == [False]
+            wifi.assert_not_called()
+
+            # Slow discovery and both launch phases leave only the unused mount budget for retry.
+            start = clock
+
+            async def slow_discovery(*_args):
+                await advance_clock(4.0)
+                return "com.example.skydive"
+
+            async def slow_launch(*_args, deadline, kill_existing, **_kwargs):
+                if not kill_existing:
+                    await advance_clock(deadline - clock)
+                    raise TimeoutError("warm launch stalled")
+                await advance_clock(deadline - clock - 0.75)
+
+            async def budgeted_post(target, port, token, data, timeout):
+                assert clock + timeout <= start + 22.0
+                if data == probe_bytes:
+                    await advance_clock(timeout)
+                    if launch.await_count == 0:
+                        raise TimeoutError("suspended")
+                return 200, b"{}"
+
+            cache.device = SimpleNamespace(serial="")
+            discover.side_effect = slow_discovery
+            launch.reset_mock()
+            launch.side_effect = slow_launch
+            raw.reset_mock()
+            raw.side_effect = budgeted_post
+            assert (await dispatch(probe, probe_bytes, bundle_id=""))[0] == 200
+            assert [call.kwargs["kill_existing"] for call in launch.call_args_list] == [False, True]
+            assert 0 < raw.call_args.args[-1] < 1.0
+            assert clock - start == 22.0
+            wifi.assert_not_called()
+
+    asyncio.run(check_usb())
     print("skydive-mcp-bridge self-test OK")
 
 
@@ -636,7 +874,7 @@ def main() -> None:
                     stdout.flush()
                 continue
 
-            if is_notification or status in (202, 204) or not body.strip():
+            if is_notification:
                 continue
 
             if status == 401:
@@ -644,12 +882,15 @@ def main() -> None:
                     _rpc_error(
                         req_id,
                         -32001,
-                        "Unauthorized: set your MCP password with --password / SKYDIVE_MCP_PASSWORD, "
-                        "or turn off 'Require password on USB' in Skydive Settings.",
+                        "Unauthorized: LAN / Wi-Fi connections require your MCP password (--password / SKYDIVE_MCP_PASSWORD). "
+                        "If connecting over USB, update Skydive on your iPhone so loopback USB connects without a password.",
                     )
                     + b"\n"
                 )
                 stdout.flush()
+                continue
+
+            if status in (202, 204) or not body.strip():
                 continue
 
             # Normalize to single-line NDJSON for MCP stdio clients.

@@ -14,19 +14,25 @@ import PhoneProbeCore
     @ObservationIgnored private var saveTicket: UInt64 = 0
 
     var isLoaded: Bool { loaded }
-    var hasUnsavedChanges: Bool { hasPendingSave }
     var customInstructions: String { snapshot.customInstructions }
     var continuityEnabled: Bool { snapshot.continuityEnabled }
-    var turns: [SkydiveMemoryTurn] { snapshot.turns }
+    var conversations: [SkydiveConversation] { snapshot.conversations }
+    var activeConversationID: UUID? { snapshot.activeConversationID }
+    var activeConversation: SkydiveConversation? { SkydiveMemoryFormatter.activeConversation(in: snapshot) }
+
+    private func accountScope(_ accountKey: String?) -> String? {
+        let trimmed = accountKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed?.isEmpty == false ? trimmed : nil
+    }
 
     func canAccessRecentTurns(forAccount accountKey: String?) -> Bool {
         guard loaded else { return false }
-        let trimmed = accountKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let scope = trimmed, !scope.isEmpty {
-            return snapshot.contextAccountID == scope ||
-                (snapshot.contextAccountID == nil && snapshot.turns.allSatisfy { $0.source == "manual" })
-        }
-        return snapshot.contextAccountID == nil && snapshot.turns.allSatisfy { $0.source == "manual" }
+        if let owner = snapshot.contextAccountID { return owner == accountScope(accountKey) }
+        return conversations.allSatisfy { $0.turns.allSatisfy { $0.source == "manual" } }
+    }
+
+    func visibleConversations(forAccount accountKey: String?) -> [SkydiveConversation] {
+        canAccessRecentTurns(forAccount: accountKey) ? conversations : []
     }
 
     func visibleTurns(forAccount accountKey: String?) -> [SkydiveMemoryTurn] {
@@ -87,35 +93,77 @@ import PhoneProbeCore
         save()
     }
 
-    func record(role: SkydiveMemoryRole, text: String, source: String, date: Date = Date(), accountKey: String? = nil) {
+    @discardableResult
+    func createNewConversation(title: String = "", accountKey: String? = nil) -> SkydiveConversation? {
         load()
-        guard loaded, continuityEnabled else { return }
-        let scoped: Bool
-        if let accountKey {
-            scoped = SkydiveMemoryFormatter.scopeTurns(to: accountKey, in: &snapshot)
-        } else if snapshot.contextAccountID != nil {
-            // Never mix unidentified turns into an account-scoped history.
-            return
-        } else {
-            scoped = false
-        }
+        guard canAccessRecentTurns(forAccount: accountKey) else { return nil }
+        SkydiveMemoryFormatter.scopeTurns(to: accountKey, in: &snapshot)
+        let conversation = SkydiveMemoryFormatter.createConversation(title: title, in: &snapshot)
+        save()
+        return conversation
+    }
+
+    func canCreateConversation(forAccount accountKey: String?) -> Bool {
+        syncAccount(accountKey)
+        return canAccessRecentTurns(forAccount: accountKey)
+    }
+
+    func prepareConversation(accountKey: String?, forceNew: Bool = false) -> UUID? {
+        syncAccount(accountKey)
+        guard canAccessRecentTurns(forAccount: accountKey) else { return nil }
+        if !forceNew, let activeConversationID { return activeConversationID }
+        return createNewConversation(accountKey: accountKey)?.id
+    }
+
+    @discardableResult
+    func selectConversation(_ id: UUID, accountKey: String? = nil) -> Bool {
+        load()
+        guard canAccessRecentTurns(forAccount: accountKey) else { return false }
+        if activeConversationID == id { return true }
+        guard SkydiveMemoryFormatter.selectConversation(id: id, in: &snapshot) else { return false }
+        save()
+        return true
+    }
+
+    @discardableResult
+    func renameConversation(_ id: UUID, title: String, accountKey: String? = nil) -> Bool {
+        load()
+        guard canAccessRecentTurns(forAccount: accountKey),
+              SkydiveMemoryFormatter.renameConversation(id: id, title: title, in: &snapshot) else { return false }
+        save()
+        return true
+    }
+
+    @discardableResult
+    func deleteConversation(_ id: UUID, accountKey: String? = nil) -> Bool {
+        load()
+        guard canAccessRecentTurns(forAccount: accountKey) else { return false }
+        var updated = snapshot
+        guard SkydiveMemoryFormatter.deleteConversation(id: id, in: &updated) else { return false }
+        return saveSync(updated)
+    }
+
+    func record(
+        role: SkydiveMemoryRole, text: String, source: String, date: Date = Date(),
+        accountKey: String? = nil, conversationID: UUID? = nil
+    ) {
+        let scope = accountScope(accountKey)
+        guard scope != nil || source == "manual" else { return }
+        load()
+        // A late live event must never re-bind storage to an old account.
+        guard loaded, continuityEnabled, snapshot.contextAccountID == scope else { return }
         let added = SkydiveMemoryFormatter.appendTurn(
             SkydiveMemoryTurn(role: role, text: text, timestamp: date, source: source),
-            into: &snapshot
+            into: &snapshot, conversationID: conversationID
         )
-        if scoped || added { save() }
+        if added { save() }
     }
 
     @discardableResult
     func addManualNote(_ text: String, accountKey: String? = nil) -> Bool {
         load()
-        guard loaded else { return false }
-        let trimmed = accountKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let scope = (trimmed?.isEmpty == false) ? trimmed : nil
-        if scope == nil && snapshot.contextAccountID != nil {
-            return false
-        }
-        let scoped = SkydiveMemoryFormatter.scopeTurns(to: scope, in: &snapshot)
+        guard canAccessRecentTurns(forAccount: accountKey) else { return false }
+        let scoped = SkydiveMemoryFormatter.scopeTurns(to: accountKey, in: &snapshot)
         let added = SkydiveMemoryFormatter.appendTurn(SkydiveMemoryTurn(role: .user, text: text, source: "manual"), into: &snapshot)
         if scoped || added { save() }
         return added
@@ -124,21 +172,34 @@ import PhoneProbeCore
     func removeTurns(at offsets: IndexSet, accountKey: String? = nil) {
         load()
         guard loaded, canAccessRecentTurns(forAccount: accountKey), !offsets.isEmpty else { return }
-        for index in offsets.reversed() { snapshot.turns.remove(at: index) }
+        var turns = snapshot.turns
+        for index in offsets.reversed() { turns.remove(at: index) }
+        snapshot.turns = turns
         save()
     }
 
     @discardableResult
-    func clearRecentContext() -> Bool {
+    func clearRecentContext(conversationID: UUID, accountKey: String?) -> Bool {
         load()
-        guard loaded else { return false }
-        if snapshot.turns.isEmpty && snapshot.contextAccountID == nil && !hasPendingSave {
-            return true
-        }
+        guard activeConversationID == conversationID, canAccessRecentTurns(forAccount: accountKey) else { return false }
+        guard !snapshot.turns.isEmpty || hasPendingSave else { return true }
         var cleared = snapshot
-        cleared.turns.removeAll()
-        cleared.contextAccountID = nil
+        cleared.turns = []
         return saveSync(cleared)
+    }
+
+    @discardableResult
+    func clearAllConversations() -> Bool {
+        load()
+        // As before, unreadable memory must not trap the user in a signed-in state.
+        guard loaded else { return true }
+        let needsSave = !conversations.isEmpty || hasPendingSave
+        guard needsSave || snapshot.contextAccountID != nil else { return true }
+        var cleared = snapshot
+        cleared.conversations.removeAll()
+        cleared.activeConversationID = nil
+        cleared.contextAccountID = nil
+        return saveSync(cleared) || !needsSave
     }
 
     func clearLongTermMemory() {
@@ -168,17 +229,13 @@ import PhoneProbeCore
         }
     }
 
-    func promptContextSection(forAccount accountKey: String? = nil) -> String {
+    func promptContextSection(forAccount accountKey: String?, conversationID: UUID?) -> String {
         load()
         guard loaded else { return "" }
-        if let accountKey {
-            if SkydiveMemoryFormatter.scopeTurns(to: accountKey, in: &snapshot) {
-                save()
-            }
-            return SkydiveMemoryFormatter.buildContextSection(from: snapshot, includeRecentTurns: true)
-        }
-        let allowUnscopedManual = snapshot.contextAccountID == nil && snapshot.turns.allSatisfy { $0.source == "manual" }
-        return SkydiveMemoryFormatter.buildContextSection(from: snapshot, includeRecentTurns: allowUnscopedManual)
+        return SkydiveMemoryFormatter.buildContextSection(
+            from: snapshot, includeRecentTurns: conversationID != nil && canAccessRecentTurns(forAccount: accountKey),
+            conversationID: conversationID
+        )
     }
 
     private func save() {

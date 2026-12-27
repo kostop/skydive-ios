@@ -20,30 +20,100 @@ public struct SkydiveMemoryTurn: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct SkydiveConversation: Codable, Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public var title: String
+    public let createdAt: Date
+    public var updatedAt: Date
+    public var turns: [SkydiveMemoryTurn]
+
+    public init(id: UUID = UUID(), title: String, createdAt: Date, updatedAt: Date, turns: [SkydiveMemoryTurn]) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.turns = turns
+    }
+}
+
 public struct SkydiveMemorySnapshot: Codable, Sendable, Equatable {
-    public var version: Int
+    public let version = 2
     public var customInstructions: String
     public var continuityEnabled: Bool
     public var contextAccountID: String?
-    public var turns: [SkydiveMemoryTurn]
+    public var conversations: [SkydiveConversation]
+    public var activeConversationID: UUID?
+
+    var activeConversationIndex: Int? {
+        guard let activeConversationID else { return nil }
+        return conversations.firstIndex { $0.id == activeConversationID }
+    }
+
+    public var turns: [SkydiveMemoryTurn] {
+        get { activeConversationIndex.map { conversations[$0].turns } ?? [] }
+        set {
+            if let index = activeConversationIndex {
+                conversations[index].turns = newValue
+                if let latest = newValue.last?.timestamp {
+                    conversations[index].updatedAt = max(conversations[index].updatedAt, latest)
+                }
+            } else if let first = newValue.first, let last = newValue.last {
+                let conversation = SkydiveConversation(
+                    title: "", createdAt: first.timestamp, updatedAt: last.timestamp, turns: newValue
+                )
+                conversations.append(conversation)
+                activeConversationID = conversation.id
+            }
+        }
+    }
 
     public init(
-        version: Int = 1,
         customInstructions: String = "",
         continuityEnabled: Bool = true,
         contextAccountID: String? = nil,
+        conversations: [SkydiveConversation] = [],
+        activeConversationID: UUID? = nil,
         turns: [SkydiveMemoryTurn] = []
     ) {
-        self.version = version
         self.customInstructions = customInstructions
         self.continuityEnabled = continuityEnabled
         self.contextAccountID = contextAccountID
-        self.turns = turns
+        self.conversations = conversations
+        self.activeConversationID = activeConversationID
+        if conversations.isEmpty, !turns.isEmpty { self.turns = turns }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version, customInstructions, continuityEnabled, contextAccountID, conversations, activeConversationID, turns
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        customInstructions = try values.decode(String.self, forKey: .customInstructions)
+        continuityEnabled = try values.decode(Bool.self, forKey: .continuityEnabled)
+        contextAccountID = try values.decodeIfPresent(String.self, forKey: .contextAccountID)
+        conversations = try values.decodeIfPresent([SkydiveConversation].self, forKey: .conversations) ?? []
+        activeConversationID = try values.decodeIfPresent(UUID.self, forKey: .activeConversationID)
+        if conversations.isEmpty, let legacyTurns = try values.decodeIfPresent([SkydiveMemoryTurn].self, forKey: .turns) {
+            turns = legacyTurns
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(version, forKey: .version)
+        try values.encode(customInstructions, forKey: .customInstructions)
+        try values.encode(continuityEnabled, forKey: .continuityEnabled)
+        try values.encodeIfPresent(contextAccountID, forKey: .contextAccountID)
+        try values.encode(conversations, forKey: .conversations)
+        try values.encodeIfPresent(activeConversationID, forKey: .activeConversationID)
     }
 }
 
 public enum SkydiveMemoryFormatter {
     public static let maxCustomInstructionsChars = 2_000
+    public static let maxStoredConversations = 20
+    public static let maxConversationTitleChars = 60
     public static let maxStoredTurns = 24
     public static let maxTurnChars = 600
     public static let defaultPromptContextChars = 2_400
@@ -81,63 +151,149 @@ public enum SkydiveMemoryFormatter {
         return truncate(clean, maxChars: maxChars)
     }
 
-    /// Binds recent turns to an authenticated account scope. When the account
-    /// changes, prior account turns are cleared while `customInstructions` and
-    /// `continuityEnabled` stay intact. Returns `true` when the snapshot changed.
+    public static func activeConversation(in snapshot: SkydiveMemorySnapshot) -> SkydiveConversation? {
+        snapshot.activeConversationIndex.map { snapshot.conversations[$0] }
+    }
+
+    public static func displayTitle(for conversation: SkydiveConversation, maxChars: Int = 28) -> String {
+        let title = cleanTitle(conversation.title, maxChars: maxConversationTitleChars)
+        if !title.isEmpty { return truncate(title, maxChars: maxChars) }
+        let first = conversation.turns.first { $0.role == .user } ?? conversation.turns.first
+        return cleanTitle(first?.text ?? "", maxChars: maxChars)
+    }
+
+    @discardableResult
+    public static func createConversation(
+        title: String = "", now: Date = Date(), in snapshot: inout SkydiveMemorySnapshot,
+        maxConversations: Int = maxStoredConversations
+    ) -> SkydiveConversation {
+        let conversation = SkydiveConversation(
+            title: cleanTitle(title, maxChars: maxConversationTitleChars), createdAt: now, updatedAt: now, turns: []
+        )
+        let retained = max(1, maxConversations) - 1
+        let protectedID = retained > 0 ? snapshot.activeConversationID : nil
+        while snapshot.conversations.count > retained {
+            var oldest: Int?
+            for index in snapshot.conversations.indices where snapshot.conversations[index].id != protectedID {
+                if let current = oldest, snapshot.conversations[current].updatedAt <= snapshot.conversations[index].updatedAt {
+                    continue
+                }
+                oldest = index
+            }
+            guard let oldest else { break }
+            snapshot.conversations.remove(at: oldest)
+        }
+        snapshot.conversations.append(conversation)
+        snapshot.activeConversationID = conversation.id
+        return conversation
+    }
+
+    @discardableResult
+    public static func selectConversation(id: UUID, in snapshot: inout SkydiveMemorySnapshot) -> Bool {
+        guard snapshot.conversations.contains(where: { $0.id == id }) else { return false }
+        snapshot.activeConversationID = id
+        return true
+    }
+
+    @discardableResult
+    public static func renameConversation(id: UUID, title: String, in snapshot: inout SkydiveMemorySnapshot) -> Bool {
+        guard let index = snapshot.conversations.firstIndex(where: { $0.id == id }) else { return false }
+        snapshot.conversations[index].title = cleanTitle(title, maxChars: maxConversationTitleChars)
+        return true
+    }
+
+    @discardableResult
+    public static func deleteConversation(id: UUID, in snapshot: inout SkydiveMemorySnapshot) -> Bool {
+        guard let index = snapshot.conversations.firstIndex(where: { $0.id == id }) else { return false }
+        snapshot.conversations.remove(at: index)
+        if snapshot.activeConversationID == id {
+            snapshot.activeConversationID = snapshot.conversations.max { $0.updatedAt < $1.updatedAt }?.id
+        }
+        return true
+    }
+
+    private static func cleanTitle(_ text: String, maxChars: Int) -> String {
+        let singleLine = sanitize(text, maxChars: .max).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return truncate(singleLine, maxChars: maxChars)
+    }
+
+    /// Binds recent conversations to an authenticated account scope, keeping shared preferences.
     @discardableResult
     public static func scopeTurns(to accountID: String?, in snapshot: inout SkydiveMemorySnapshot) -> Bool {
         let trimmed = accountID?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let scope = trimmed, !scope.isEmpty else { return false }
-        if let existing = snapshot.contextAccountID {
-            guard existing != scope else { return false }
-            snapshot.turns.removeAll()
-            snapshot.contextAccountID = scope
-            return true
-        }
-        // Unscoped pre-existing session turns cannot be proven to belong to this account;
-        // preserve only manual notes added locally before sign-in.
-        snapshot.turns.removeAll { $0.source != "manual" }
+        guard snapshot.contextAccountID != scope else { return false }
+        // Unscoped session turns and titles cannot be proven to belong to this account.
+        let manualTurns = snapshot.contextAccountID == nil
+            ? snapshot.conversations.flatMap { $0.turns.filter { $0.source == "manual" } }
+                .sorted { $0.timestamp < $1.timestamp }
+            : []
+        snapshot.conversations.removeAll()
+        snapshot.activeConversationID = nil
         snapshot.contextAccountID = scope
+        snapshot.turns = Array(manualTurns.suffix(maxStoredTurns))
         return true
     }
 
     /// Inserts a sanitized turn in chronological order by timestamp (so prompts
     /// acknowledged after a fast-feedback reply stay ordered before their reply)
     /// while deduplicating identical role+text within `dedupeWindowSeconds`.
-    /// Returns `true` when `snapshot.turns` changed.
+    /// An explicit ID pins the write even when another conversation is active.
     @discardableResult
     public static func appendTurn(
         _ turn: SkydiveMemoryTurn,
         into snapshot: inout SkydiveMemorySnapshot,
+        conversationID: UUID? = nil,
         maxTurns: Int = maxStoredTurns,
         maxTurnChars: Int = maxTurnChars,
         dedupeWindowSeconds: TimeInterval = 5
     ) -> Bool {
+        let index: Int?
+        if let conversationID {
+            guard let pinned = snapshot.conversations.firstIndex(where: { $0.id == conversationID }) else { return false }
+            index = pinned
+        } else {
+            index = snapshot.activeConversationIndex
+        }
         guard maxTurns > 0 else {
-            let hadTurns = !snapshot.turns.isEmpty
-            snapshot.turns.removeAll()
-            return hadTurns
+            guard let index, !snapshot.conversations[index].turns.isEmpty else { return false }
+            snapshot.conversations[index].turns.removeAll()
+            return true
         }
         let text = sanitize(turn.text, maxChars: maxTurnChars)
         guard !text.isEmpty else { return false }
-        if snapshot.turns.contains(where: { existing in
-            existing.role == turn.role && existing.text == text &&
-                abs(turn.timestamp.timeIntervalSince(existing.timestamp)) <= dedupeWindowSeconds
+        let candidate = SkydiveMemoryTurn(id: turn.id, role: turn.role, text: text, timestamp: turn.timestamp, source: turn.source)
+        if let index {
+            return insertTurn(candidate, into: &snapshot.conversations[index], maxTurns: maxTurns,
+                dedupeWindowSeconds: dedupeWindowSeconds)
+        }
+        createConversation(now: candidate.timestamp, in: &snapshot)
+        snapshot.conversations[snapshot.conversations.count - 1].turns = [candidate]
+        return true
+    }
+
+    private static func insertTurn(
+        _ candidate: SkydiveMemoryTurn, into conversation: inout SkydiveConversation,
+        maxTurns: Int, dedupeWindowSeconds: TimeInterval
+    ) -> Bool {
+        if conversation.turns.contains(where: { existing in
+            existing.id == candidate.id || (existing.role == candidate.role && existing.text == candidate.text &&
+                abs(candidate.timestamp.timeIntervalSince(existing.timestamp)) <= dedupeWindowSeconds)
         }) {
             return false
         }
-        let candidate = SkydiveMemoryTurn(id: turn.id, role: turn.role, text: text, timestamp: turn.timestamp, source: turn.source)
-        var insertIndex = snapshot.turns.count
-        while insertIndex > 0 && snapshot.turns[insertIndex - 1].timestamp > candidate.timestamp {
+        var insertIndex = conversation.turns.count
+        while insertIndex > 0 && conversation.turns[insertIndex - 1].timestamp > candidate.timestamp {
             insertIndex -= 1
         }
-        if insertIndex == 0 && snapshot.turns.count >= maxTurns {
+        if insertIndex == 0 && conversation.turns.count >= maxTurns {
             return false
         }
-        snapshot.turns.insert(candidate, at: insertIndex)
-        if snapshot.turns.count > maxTurns {
-            snapshot.turns.removeFirst(snapshot.turns.count - maxTurns)
+        conversation.turns.insert(candidate, at: insertIndex)
+        if conversation.turns.count > maxTurns {
+            conversation.turns.removeFirst(conversation.turns.count - maxTurns)
         }
+        conversation.updatedAt = max(conversation.updatedAt, candidate.timestamp)
         return true
     }
 
@@ -146,6 +302,7 @@ public enum SkydiveMemoryFormatter {
     public static func buildContextSection(
         from snapshot: SkydiveMemorySnapshot,
         includeRecentTurns: Bool = true,
+        conversationID: UUID? = nil,
         maxRecentTurns: Int = defaultPromptTurns,
         maxContextChars: Int = defaultPromptContextChars,
         timeZone: TimeZone = .current
@@ -156,7 +313,10 @@ public enum SkydiveMemoryFormatter {
         Follow these standing user preferences across sessions unless a newer spoken or typed instruction overrides them:
         \(instructions)
         """
-        guard includeRecentTurns, snapshot.continuityEnabled, !snapshot.turns.isEmpty, maxRecentTurns > 0 else { return context }
+        guard includeRecentTurns, snapshot.continuityEnabled, maxRecentTurns > 0 else { return context }
+        guard let id = conversationID ?? snapshot.activeConversationID,
+              let conversation = snapshot.conversations.first(where: { $0.id == id }),
+              !conversation.turns.isEmpty else { return context }
         let heading = """
         [Recent Context From Prior Sessions]
         Background from earlier sessions on this phone for continuity ONLY. Never automatically re-execute earlier requests; wait for the user's new spoken or typed instruction and use this context only to understand follow-ups or ongoing tasks:
@@ -171,7 +331,7 @@ public enum SkydiveMemoryFormatter {
         time.dateFormat = "HH:mm"
 
         var newestFirst: [String] = []
-        for turn in snapshot.turns.suffix(maxRecentTurns).reversed() {
+        for turn in conversation.turns.suffix(maxRecentTurns).reversed() {
             let text = sanitize(turn.text, maxChars: maxTurnChars)
                 .split(whereSeparator: \.isWhitespace).joined(separator: " ")
             guard !text.isEmpty else { continue }
@@ -198,6 +358,7 @@ public enum SkydiveMemoryFormatter {
     }
 
     private static func truncate(_ text: String, maxChars: Int) -> String {
+        guard maxChars > 0 else { return "" }
         guard let limit = text.index(text.startIndex, offsetBy: maxChars, limitedBy: text.endIndex),
               limit < text.endIndex else { return text }
         return String(text[..<text.index(before: limit)]) + "…"
