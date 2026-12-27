@@ -264,9 +264,11 @@ import Testing
     @Test func instructionsBoundCatalogAndRetainCommandAndTrustRules() {
         let catalog = [RemoteMCPToolInfo(name: "everyinfra_search", requiredParams: ["tool"], optionalParams: ["params"])] +
             (0..<64).map { RemoteMCPToolInfo(name: "tool_\($0)", requiredParams: ["a_long_required_parameter"], optionalParams: ["a_long_optional_parameter"]) }
-        let instructions = RemoteMCPFormatter.buildInstructionsSection(serverName: "Example Search", tools: catalog, maxChars: 850)
-        #expect(instructions.count <= 850)
+        let instructions = RemoteMCPFormatter.buildInstructionsSection(serverName: "Example Search", tools: catalog, maxChars: 900)
+        #expect(instructions.count <= 900)
         #expect(instructions.contains("Example Search"))
+        #expect(instructions.contains("normal iPhone screen control"))
+        #expect(!instructions.contains("Only use MCP"))
         #expect(instructions.contains("[[mcp:<tool_name>:<json_object>]]"))
         #expect(instructions.contains("everyinfra_list_capabilities (free) before everyinfra_call_api"))
         #expect(instructions.contains("wait for its injected [MCP tool result ...]"))
