@@ -27,14 +27,65 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Prepare build tools
+      - name: Cache Rust XCFramework
+        uses: actions/cache@v4
+        id: rust-xcframework-cache
+        with:
+          # Keep bootstrap.py's checkout destination absent until it clones.
+          path: .cache/DeviceHubFFI.xcframework
+          key: ${{ runner.os }}-devicehub-xcframework-rust1.95.0-${{ hashFiles('dependencies.json', 'Patches/**', 'Scripts/build-glide-pairing.sh', 'Scripts/enable-quick-launch.py') }}
+
+      - name: Validate cached Rust XCFramework
+        id: validate-rust-xcframework-cache
+        env:
+          RUST_XCFRAMEWORK_CACHE_HIT: ${{ steps.rust-xcframework-cache.outputs.cache-hit }}
         run: |
-          brew install xcodegen ripgrep
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
-            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          valid_cache=false
+          if [[ "$RUST_XCFRAMEWORK_CACHE_HIT" == true ]] &&
+             bash Scripts/build-macos.sh --check-rust-xcframework-cache; then
+            valid_cache=true
           fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "valid_cache=$valid_cache" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo downloads
+        if: ${{ steps.validate-rust-xcframework-cache.outputs.valid_cache != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-${{ hashFiles('dependencies.json', 'Patches/devicehub-cargo-lock.patch') }}
+
+      - name: Cache SwiftPM source packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/SourcePackages
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-${{ hashFiles('project.yml', 'Package.swift', 'Runtime/Package.swift', 'dependencies.json') }}
+          restore-keys: ${{ runner.os }}-spm-
+
+      - name: Prepare build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          RUST_XCFRAMEWORK_CACHE_VALID: ${{ steps.validate-rust-xcframework-cache.outputs.valid_cache }}
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if ! command -v rg >/dev/null 2>&1; then
+            brew install ripgrep
+          fi
+          if [[ "$RUST_XCFRAMEWORK_CACHE_VALID" != true ]]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+              sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+            fi
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Patch for free Apple account signing (external LocalDevVPN)
         env:
@@ -44,6 +95,8 @@ jobs:
           git diff --stat
 
       - name: Build unsigned IPA and run Swift package tests
+        env:
+          SKYDIVE_REUSE_CACHED_RUST_XCFRAMEWORK: "1"
         run: |
           bash Scripts/build-macos.sh
           test -f .build/cell-use-demo-unsigned.ipa

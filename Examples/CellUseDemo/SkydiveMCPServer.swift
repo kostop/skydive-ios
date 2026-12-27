@@ -572,9 +572,12 @@ final class SkydiveMCPServer {
         let keyboard = SkydiveKeyboardBridge.shared.diagnostics()
         let appleKeyboards = CellUseRuntime.appleKeyboardsInfo()
         let memory = SkydiveMemoryStore.shared
+        let remoteMCP = SkydiveMCPClientStore.shared
         memory.syncAccount(account.contextScopeKey)
         var payload: [String: Any] = [
             "signedIn": account.signedIn,
+            "remoteMCPEnabled": remoteMCP.enabled,
+            "remoteMCPToolCount": remoteMCP.isReadyForLiveCalls ? remoteMCP.availableTools.count : 0,
             "memoryContinuityEnabled": memory.continuityEnabled,
             "memoryTurnsCount": memory.visibleTurns(forAccount: account.contextScopeKey).count,
             "hasLongTermMemory": !memory.customInstructions.isEmpty,

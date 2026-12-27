@@ -376,6 +376,7 @@ struct GlideHome: View {
             Text("When you tap Start or run the Start Skydive shortcut, your screen and microphone, including visible notifications, will stream to OpenAI. Sharing continues when you return here until you tap Pause or Stop.")
         }
         .task {
+            GlideAccount.onSignOut = { try SkydiveMCPClientStore.shared.handleSignOut() }
             memory.syncAccount(account.contextScopeKey)
             mcp.attach(model:model,account:account,live:live)
         }
@@ -411,6 +412,7 @@ private struct SkydiveSettings: View {
     let diagnostics: GlideDiagnostics
     let mcp: SkydiveMCPServer
     let memory: SkydiveMemoryStore
+    @State private var remoteMCP = SkydiveMCPClientStore.shared
     @Environment(\.dismiss) private var dismiss
     @AppStorage("skydive.shareConsent.v2") private var consent = true
     @AppStorage("launch.disabled") private var launchDisabled = false
@@ -433,6 +435,7 @@ private struct SkydiveSettings: View {
         if !model.closing && (model.hasSession || model.connecting) { await model.stop() }
     }
     @State private var logoutError = false
+    @State private var logoutErrorMessage = ""
     @State private var destination: Destination?
     private enum Destination: String, Identifiable {
         case phone, usage
@@ -463,6 +466,23 @@ private struct SkydiveSettings: View {
                             Spacer()
                             Text(mcp.running ? "Running" : (mcp.enabled ? "Error" : "Off"))
                                 .font(.caption).foregroundStyle(mcp.running ? .green : .secondary)
+                        }
+                    }
+                    NavigationLink { RemoteMCPSettingsView(store:remoteMCP) } label: {
+                        HStack {
+                            Label("EveryInfra / MCP",systemImage:"network")
+                            Spacer()
+                            Group {
+                                if remoteMCP.enabled {
+                                    if remoteMCP.hasAPIKey {
+                                        Text("On · \(remoteMCP.availableTools.count) tools")
+                                    } else {
+                                        Text("Needs key")
+                                    }
+                                } else {
+                                    Text("Off")
+                                }
+                            }.font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     NavigationLink {
@@ -567,6 +587,7 @@ private struct SkydiveSettings: View {
                     memory.load()
                     if memory.isLoaded && (!memory.turns.isEmpty || memory.hasUnsavedChanges) {
                         guard memory.clearRecentContext() else {
+                            logoutErrorMessage = "Couldn’t clear recent context. Unlock your iPhone and try again."
                             logoutError = true
                             return
                         }
@@ -574,18 +595,21 @@ private struct SkydiveSettings: View {
                         _ = memory.clearRecentContext()
                     }
                     do {
-                        try account.logout()
+                        try account.logout { try SkydiveMCPClientStore.shared.handleSignOut() }
                         live.stop()
                         consent = false
                         dismiss()
-                    } catch { logoutError = true }
+                    } catch {
+                        logoutErrorMessage = (error as? GlideError)?.message ?? "Unlock your iPhone and try again."
+                        logoutError = true
+                    }
                 }
             } message: {
-                Text("Recent context will be cleared. Long-term preferences will stay on this iPhone.")
+                Text("Recent context and the saved remote MCP key will be cleared. Long-term preferences will stay on this iPhone.")
             }
             .alert("Couldn’t sign out",isPresented:$logoutError) {
                 Button("OK",role:.cancel) {}
-            } message: { Text("Unlock your iPhone and try again.") }
+            } message: { Text(logoutErrorMessage) }
         }
         .multilineTextAlignment(.leading)
     }
@@ -1029,6 +1053,244 @@ private struct SkydiveKeyboardSetup: View {
             }
         }
         .onDisappear { SkydiveKeyboardBridge.shared.setTestMode(false) }
+    }
+}
+
+private struct RemoteMCPSettingsView: View {
+    @Bindable var store: SkydiveMCPClientStore
+    @State private var endpoint = ""
+    @State private var key = ""
+    @State private var query = ""
+    @State private var accountResult: RemoteMCPCallResult?
+    @State private var searchResult: RemoteMCPCallResult?
+    @State private var testing: Test?
+    @State private var confirmEndpoint = false
+    @State private var endpointChange = ""
+
+    private enum Test { case account, search }
+
+    private var busy: Bool { store.refreshingTools || testing != nil }
+    private var hasEndpointEdit: Bool { endpoint != store.endpointURLString }
+    private var canTest: Bool { !busy && !hasEndpointEdit && store.isReadyForLiveCalls }
+    private var queryText: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
+
+    var body: some View {
+        Form {
+            Section("Connection") {
+                Toggle("Enable EveryInfra / MCP tools",isOn:$store.enabled)
+                TextField("Endpoint URL",text:$endpoint)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit { changeEndpoint(endpoint) }
+                Button("Save Endpoint") { changeEndpoint(endpoint) }
+                    .disabled(!hasEndpointEdit)
+                Button("Reset to EveryInfra") { changeEndpoint(RemoteMCPConfigValidator.defaultEveryInfraURL) }
+                    .disabled(endpoint == RemoteMCPConfigValidator.defaultEveryInfraURL && !hasEndpointEdit)
+            }.disabled(busy)
+            Section("API Key") {
+                SecureField("API key",text:$key)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .privacySensitive()
+                HStack {
+                    Button("Save") {
+                        if store.saveAPIKey(key) {
+                            key = ""
+                            clearTestResults()
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || hasEndpointEdit)
+                    Spacer()
+                    Button("Clear",role:.destructive) {
+                        store.clearAPIKey()
+                        key = ""
+                        clearTestResults()
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!store.hasAPIKey && !store.apiKeyRemovalPending)
+                }
+                if store.apiKeyRemovalPending {
+                    Label("Key blocked pending removal",systemImage:"exclamationmark.lock")
+                        .font(.caption).foregroundStyle(.red)
+                } else if let hint = store.apiKeyHint {
+                    Label("Keychain: \(hint)",systemImage:"lock.fill")
+                        .font(.caption).foregroundStyle(.secondary).privacySensitive()
+                } else {
+                    Label("No key saved in Keychain",systemImage:"lock")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.disabled(busy)
+            Section("Tools") {
+                Button("Test & Refresh Tools") { Task { await store.refreshTools() } }
+                    .disabled(!canTest)
+                if store.refreshingTools { ProgressView("Refreshing tools…") }
+                if !store.lastError.isEmpty {
+                    Label(store.lastError,systemImage:"exclamationmark.circle").foregroundStyle(.red)
+                } else if !store.statusMessage.isEmpty {
+                    Label(store.statusMessage,systemImage:"info.circle").foregroundStyle(.secondary)
+                }
+                DisclosureGroup("\(store.serverName) · \(store.availableTools.count) tools") {
+                    if store.availableTools.isEmpty {
+                        Text("No tools listed. Test & Refresh Tools to load the server catalog.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.availableTools) { tool in
+                            VStack(alignment:.leading,spacing:4) {
+                                Text(verbatim:tool.name).font(.footnote.monospaced())
+                                if !tool.description.isEmpty {
+                                    Text(verbatim:tool.description).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if !tool.requiredParams.isEmpty {
+                                    Text("Required: \(tool.requiredParams.joined(separator:", "))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                if !tool.optionalParams.isEmpty {
+                                    Text("Optional: \(tool.optionalParams.joined(separator:", "))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Section("EveryInfra Account") {
+                Button("Check EveryInfra Account") { runTest(.account) }
+                    .disabled(!canTest)
+                if testing == .account { ProgressView("Checking account…") }
+                if let accountResult {
+                    resultText(accountResult,text:Self.preview(accountResult.text, search:false))
+                }
+            }
+            Section {
+                TextField("Web search query",text:$query)
+                    .submitLabel(.search)
+                    .onSubmit { runTest(.search) }
+                    .disabled(busy)
+                Button("Search") { runTest(.search) }
+                    .disabled(!canTest || queryText.isEmpty)
+                if testing == .search { ProgressView("Searching…") }
+                if let searchResult {
+                    resultText(searchResult,text:Self.preview(searchResult.text, search:true))
+                }
+            } header: {
+                Text("Quick Search Test")
+            } footer: {
+                Text("EveryInfra may charge for web searches.")
+            }
+            Section("Recent Tool Calls") {
+                if store.recentCalls.isEmpty {
+                    Text("No recent calls.").foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.recentCalls) { call in
+                        VStack(alignment:.leading,spacing:4) {
+                            HStack {
+                                Text(verbatim:call.toolName).font(.footnote.monospaced())
+                                Spacer()
+                                Text(call.date,style:.time).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Label(call.isError ? "Error" : "Success",systemImage:call.isError ? "exclamationmark.circle" : "checkmark.circle")
+                                .font(.caption).foregroundStyle(call.isError ? .red : .secondary)
+                            Text(verbatim:call.preview).font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(3).privacySensitive()
+                        }
+                    }
+                    Button("Clear Recent Calls",role:.destructive) { store.clearRecentCalls() }
+                }
+            }
+            Section("Privacy") {
+                Text("Tool queries go to the configured MCP server. During a live session, tool outputs are sent to OpenAI as temporary session input; Skydive does not save them to conversation memory.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("EveryInfra / MCP")
+        .onAppear { endpoint = store.endpointURLString }
+        .confirmationDialog("Change MCP endpoint?",isPresented:$confirmEndpoint,titleVisibility:.visible) {
+            Button("Use This Endpoint") { applyEndpoint(endpointChange) }
+        } message: {
+            Text("Future MCP requests will send the saved API key to \(endpointChange). Only continue if you trust this endpoint.")
+        }
+    }
+
+    private func changeEndpoint(_ raw: String) {
+        if let url = store.validatedEndpoint(raw),
+           url.absoluteString != store.endpointURLString, store.hasAPIKey {
+            endpointChange = url.absoluteString
+            confirmEndpoint = true
+        } else {
+            applyEndpoint(raw)
+        }
+    }
+
+    private func applyEndpoint(_ raw: String) {
+        if store.setEndpointURL(raw) {
+            endpoint = store.endpointURLString
+            clearTestResults()
+        }
+    }
+
+    private func clearTestResults() {
+        accountResult = nil
+        searchResult = nil
+    }
+
+    private func runTest(_ test: Test) {
+        let query = queryText
+        guard canTest, test == .account || !query.isEmpty else { return }
+        testing = test
+        switch test {
+        case .account: accountResult = nil
+        case .search: searchResult = nil
+        }
+        Task {
+            defer { testing = nil }
+            let result: RemoteMCPCallResult
+            do {
+                let args: Data
+                let name: String
+                switch test {
+                case .account:
+                    name = "everyinfra_get_account"
+                    args = Data("{}".utf8)
+                case .search:
+                    name = "everyinfra_search"
+                    args = try JSONSerialization.data(withJSONObject:["tool":"web","params":["q":query,"num":3]])
+                }
+                result = try await store.callTool(name:name,argumentsJSON:args)
+            } catch {
+                result = RemoteMCPCallResult(text:SkydiveMCPClientStore.safeMessage(for:error),isError:true)
+            }
+            switch test {
+            case .account: accountResult = result
+            case .search: searchResult = result
+            }
+        }
+    }
+
+    private func resultText(_ result: RemoteMCPCallResult, text: String) -> some View {
+        Text(verbatim:text)
+            .font(.footnote).foregroundStyle(result.isError ? .red : .secondary)
+            .textSelection(.enabled).privacySensitive()
+    }
+
+    private static func preview(_ text: String, search: Bool) -> String {
+        var display = text.isEmpty ? "No text returned." : text
+        if let object = (try? JSONSerialization.jsonObject(with:Data(text.utf8))) as? [String:Any] {
+            let data = object["data"] as? [String:Any]
+            let results = (object["results"] ?? data?["results"] ?? object["data"]) as? [[String:Any]]
+            if search, let first = results?.first {
+                let title = first["title"] as? String
+                let snippet = (first["snippet"] ?? first["text"] ?? first["description"]) as? String
+                display = [title,snippet].compactMap { $0 }.joined(separator:"\n")
+                if display.isEmpty { display = text }
+            } else if let pretty = try? JSONSerialization.data(withJSONObject:object,options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]) {
+                display = String(decoding:pretty,as:UTF8.self)
+            }
+        }
+        let limit = search ? 900 : 1800
+        guard let end = display.index(display.startIndex,offsetBy:limit,limitedBy:display.endIndex), end != display.endIndex else { return display }
+        return String(display[..<display.index(before:end)]) + "…"
     }
 }
 

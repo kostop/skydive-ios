@@ -7,6 +7,7 @@ import DeviceHubClient
 import DeviceHubCore
 import DeviceHubMedia
 import Foundation
+import PhoneProbeCore
 @preconcurrency import WebRTC
 
 extension RemoteDisplayFrame {
@@ -78,7 +79,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private(set) var micMuted = false
     private(set) var message = ""
     private(set) var lastFailureDetail = ""
-    private(set) var actionInFlight = false
+    private var phoneActionInFlight = false
+    var actionInFlight: Bool { phoneActionInFlight || !activeMCPTasks.isEmpty }
     private(set) var note: SessionNote?
     static let idleSleepDefaultsKey = "skydive.idleSleepSeconds"
 
@@ -147,9 +149,22 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             }
         }
     }
+    private enum TextInputError: LocalizedError, Equatable {
+        case closed, sendFailed, ackTimeout
+
+        var errorDescription: String? {
+            switch self {
+            case .closed: "Skydive command channel is closed."
+            case .sendFailed: "Could not send text prompt on command channel."
+            case .ackTimeout: "Timed out waiting for input.accepted from Skydive."
+            }
+        }
+    }
+
     private var pendingInitialPrompt: String?
     private var sessionReadyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var pendingInputAcks: [String: CheckedContinuation<Void, Error>] = [:]
+    private var activeMCPTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingAssistantTranscripts: [String: (text: String, date: Date)] = [:]
     @ObservationIgnored private var pendingAssistantTranscriptOrder: [String] = []
     private var lastHelp: (text:String, time:Double)?
@@ -507,6 +522,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         cancelContact()
         armed = false
         paused = true
+        cancelMCPTasks()
         frameGate.signal()
         shareAfter = .distantFuture
         frameTime = .distantPast
@@ -563,6 +579,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         armed = false; paused = false; pendingInitialPrompt = nil
         pendingAssistantTranscripts.removeAll()
         pendingAssistantTranscriptOrder.removeAll()
+        cancelMCPTasks()
         resolveSessionReadyWaiters(false)
         failAllInputAcks(GlideError(reason.isEmpty ? "Session ended." : reason))
         idleWatchdog?.cancel(); idleWatchdog = nil
@@ -610,7 +627,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         pendingAssistantTranscriptOrder.removeAll()
         message = "Connecting…"; device = session
         lastFailureDetail = ""
-        actionInFlight = false
+        phoneActionInFlight = false
         SkydiveKeyboardBridge.shared.rebindIfNeeded()
         SkydiveKeyboardBridge.shared.setSessionActive(true)
         frameModel = model
@@ -719,40 +736,81 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw GlideError("Prompt cannot be empty.") }
         guard active, connected else { throw GlideError("Skydive session is not connected.") }
+        let submittedIn = generation
         if !sessionReady {
             _ = await waitUntilSessionReady(timeout: .seconds(10))
         }
+        try Task.checkCancellation()
+        guard generation == submittedIn else { throw GlideError("Skydive session changed.") }
+        let submittedAt = Date()
+        let accountKey = usageAccount?.contextScopeKey
+        noteUserActivity(source: "keyboard")
+        let eventID = try await appendTextInput(trimmed, ackTimeout: ackTimeout)
+        if generation == submittedIn {
+            SkydiveMemoryStore.shared.record(
+                role: .user, text: trimmed, source: "typed", date: submittedAt,
+                accountKey: accountKey ?? usageAccount?.contextScopeKey
+            )
+            noteUserActivity(source: "keyboard")
+        }
+        return eventID
+    }
+
+    private func cancelMCPTasks() {
+        for task in activeMCPTasks.values { task.cancel() }
+        activeMCPTasks.removeAll()
+    }
+
+    private func sendInternalToolResult(_ text: String) async {
+        guard streaming, !Task.isCancelled else { return }
+        let expectedGeneration = generation
+        let ready = sessionReady ? true : await waitUntilSessionReady(timeout: .seconds(3))
+        guard streaming, generation == expectedGeneration, !Task.isCancelled else { return }
+        guard ready else {
+            display(SessionNote(.help,"Couldn’t send the MCP result: the session isn’t ready."))
+            return
+        }
+        do {
+            // Tool output is transient session input, not a user-authored memory turn.
+            _ = try await appendTextInput(text, ackTimeout: .seconds(10))
+        } catch {
+            guard generation == expectedGeneration, !Task.isCancelled else { return }
+            let text = (error as? TextInputError) == .ackTimeout
+                ? "Delivery of the MCP result wasn’t confirmed."
+                : "Couldn’t send the MCP result on the command channel."
+            display(SessionNote(.help,text))
+        }
+    }
+
+    private func appendTextInput(_ text: String, ackTimeout: Duration) async throws -> String {
+        try Task.checkCancellation()
         guard active, connected, let ch = channel, ch.readyState == .open else {
-            throw GlideError("Skydive command channel is closed.")
+            throw TextInputError.closed
         }
         let eventID = "evt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
         let submissionID = UUID().uuidString.lowercased()
         let payload: [String: Any] = [
             "event_id": eventID,
             "type": "input.text.append",
-            "text": trimmed,
+            "text": text,
             "source": "typed",
             "submission_id": submissionID,
         ]
         let data = try JSONSerialization.data(withJSONObject: payload)
-        let submittedIn = generation
-        let submittedAt = Date()
-        let accountKey = usageAccount?.contextScopeKey
-        noteUserActivity(source: "keyboard")
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 self.pendingInputAcks[eventID] = continuation
                 let sent = ch.sendData(RTCDataBuffer(data: data, isBinary: false))
                 if !sent {
                     if let pending = self.pendingInputAcks.removeValue(forKey: eventID) {
-                        pending.resume(throwing: GlideError("Could not send text prompt on command channel."))
+                        pending.resume(throwing: TextInputError.sendFailed)
                     }
                     return
                 }
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: ackTimeout)
                     guard let self, let pending = self.pendingInputAcks.removeValue(forKey: eventID) else { return }
-                    pending.resume(throwing: GlideError("Timed out waiting for input.accepted from Skydive."))
+                    pending.resume(throwing: TextInputError.ackTimeout)
                 }
             }
         } onCancel: {
@@ -761,13 +819,6 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 pending.resume(throwing: CancellationError())
             }
         }
-        if generation == submittedIn {
-            SkydiveMemoryStore.shared.record(
-                role: .user, text: trimmed, source: "typed", date: submittedAt,
-                accountKey: accountKey ?? usageAccount?.contextScopeKey
-            )
-        }
-        noteUserActivity(source: "keyboard")
         return eventID
     }
 
@@ -834,7 +885,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         let answer = try await account.answer(
             pc.localDescription?.sdp ?? offer.sdp, width: cursor.width, height: cursor.height,
             pairedLaunchAvailable: skydive_launch_available(), initialPrompt: initialPrompt,
-            memoryContext: SkydiveMemoryStore.shared.promptContextSection(forAccount: account.contextScopeKey)
+            memoryContext: SkydiveMemoryStore.shared.promptContextSection(forAccount: account.contextScopeKey),
+            mcpContext: SkydiveMCPClientStore.shared.promptInstructionsSection()
         )
         try Task.checkCancellation()
         try await pc.setRemoteDescription(RTCSessionDescription(type:.answer,sdp:answer))
@@ -1251,6 +1303,43 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 diagnostics.record(actionKind,.ended,since:began)
                 stop("Voice assistant ended the call.", .hangup); return
             }
+            if kind == "computer.text", let rawText = body["text"] as? String, RemoteMCPCommand.isReserved(rawText) {
+                let store = SkydiveMCPClientStore.shared
+                var result: [String:Any] = ["command_id":id,"status":"failed","code":"execution_failed",
+                    "timestamp":Int((ProcessInfo.processInfo.systemUptime-origin)*1e6)]
+                guard streaming, arrival >= max(inputSince,acceptingNotesSince), feedback.accepts(arrival:arrival,kind:kind),
+                      store.isReadyForLiveCalls, let cmd = RemoteMCPCommand.parse(rawText), activeMCPTasks.count < 2 else {
+                    receipts[id] = result
+                    results.append(result)
+                    continue
+                }
+                result["status"] = "succeeded"
+                result.removeValue(forKey:"code")
+                receipts[id] = result
+                results.append(result)
+                try sendCommandResults(results)
+                results.removeAll(keepingCapacity:true)
+                display(SessionNote(.progress,"Calling \(store.visibleToolName(cmd.toolName))…"),arrival:arrival)
+                let taskID = UUID()
+                let expectedGeneration = generation
+                activeMCPTasks[taskID] = Task { [weak self] in
+                    guard let self else { return }
+                    defer { self.activeMCPTasks.removeValue(forKey:taskID) }
+                    guard self.streaming, self.generation == expectedGeneration, !Task.isCancelled else { return }
+                    let result: RemoteMCPCallResult
+                    do {
+                        result = try await store.callTool(name:cmd.toolName,argumentsJSON:cmd.argumentsJSON)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        result = RemoteMCPCallResult(text:SkydiveMCPClientStore.safeMessage(for:error),isError:true)
+                    }
+                    guard self.streaming, self.generation == expectedGeneration, !Task.isCancelled,
+                          let text = store.formatSessionResult(toolName:cmd.toolName,result:result) else { return }
+                    await self.sendInternalToolResult(text)
+                }
+                continue
+            }
             var linkPath: GlideReport.LinkPath?
             var pickupMs: Int?
             var serviceMs: Int?
@@ -1395,6 +1484,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     frameTime = .distantPast
                     cursor = GlideCursor(width:cursor.width,height:cursor.height)
                 } else if let action = try cursor.decode(body) {
+                    if case let .typeText(text) = action, RemoteMCPCommand.isReserved(text) {
+                        throw GlideError("MCP commands cannot be typed into apps.")
+                    }
                     issue = .inputUnavailable
                     guard let device, frameTime > lastAction, let geometry = screenGeometry else { throw GlideError("Input unavailable.") }
                     let requiresOutsideApp: Bool
@@ -1425,8 +1517,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     }
                     // Never send the model a partial scroll as the next actionable view.
                     scrollInFlight = kind == "computer.scroll"
-                    actionInFlight = true
-                    defer { scrollInFlight = false; actionInFlight = false }
+                    phoneActionInFlight = true
+                    defer { scrollInFlight = false; phoneActionInFlight = false }
                     let pace = navigated ? 1.0 : 0.65
                     try await PhoneInputDelivery.deliver(action,settleVertical:kind != "computer.hotkey",contextIsValid:{
                         self.transition == current && self.streaming &&
@@ -1494,15 +1586,17 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             receipt["timestamp"] = Int((ProcessInfo.processInfo.systemUptime-origin)*1e6)
             receipts[id] = receipt; results.append(receipt)
         }
-        if !results.isEmpty {
-            failure = .replyFailed
-            let replyID = UUID().uuidString
-            let reply: [String:Any] = ["type":"computer.command.results","event_id":replyID,"results":results,"held_modifiers":cursor.heldModifierNames]
-            let buffer = RTCDataBuffer(data:try JSONSerialization.data(withJSONObject:reply),isBinary:false)
-            let sent = ProcessInfo.processInfo.systemUptime
-            guard channel?.sendData(buffer) == true else { throw GlideError("Could not acknowledge command.") }
-            diagnostics.sentReply(id:replyID,at:sent)
+        try sendCommandResults(results)
+    }
 
-        }
+    private func sendCommandResults(_ results: [[String:Any]]) throws {
+        guard !results.isEmpty else { return }
+        failure = .replyFailed
+        let replyID = UUID().uuidString
+        let reply: [String:Any] = ["type":"computer.command.results","event_id":replyID,"results":results,"held_modifiers":cursor.heldModifierNames]
+        let buffer = RTCDataBuffer(data:try JSONSerialization.data(withJSONObject:reply),isBinary:false)
+        let sent = ProcessInfo.processInfo.systemUptime
+        guard channel?.sendData(buffer) == true else { throw GlideError("Could not acknowledge command.") }
+        diagnostics.sentReply(id:replyID,at:sent)
     }
 }

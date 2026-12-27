@@ -121,6 +121,7 @@ struct SessionVault {
 }
 
 @MainActor @Observable final class GlideAccount {
+    static var onSignOut: (@MainActor () throws -> Void)?
     static let userAgent = "Glide/0.30.0 (iOS) SkydiveEvents/1"
     private static let expiredSignIn = "Your sign-in expired. Sign out and reconnect ChatGPT."
     private let issuer = "https://auth.openai.com"
@@ -270,7 +271,8 @@ struct SessionVault {
         try vault.write(saved)
         session = saved
     }
-    func logout() throws {
+    func logout(onSignOut: (@MainActor () throws -> Void)? = nil) throws {
+        try (onSignOut ?? Self.onSignOut)?()
         try vault.clear()
         session = nil
         lastUsageError = ""
@@ -385,10 +387,10 @@ struct SessionVault {
         request.setValue(session.accountID,forHTTPHeaderField:"ChatGPT-Account-Id")
     }
 
-    func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String? = nil, memoryContext: String = "") async throws -> String {
+    func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String? = nil, memoryContext: String = "", mcpContext: String = "") async throws -> String {
         do {
             let sdp = try await requestAnswer(sdp,width:width,height:height,
-                pairedLaunchAvailable:pairedLaunchAvailable,initialPrompt:initialPrompt,memoryContext:memoryContext)
+                pairedLaunchAvailable:pairedLaunchAvailable,initialPrompt:initialPrompt,memoryContext:memoryContext,mcpContext:mcpContext)
             try Task.checkCancellation()
             lastConnectionError = ""
             lastHTTPStatus = nil
@@ -409,7 +411,7 @@ struct SessionVault {
         }
     }
 
-    private func requestAnswer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String?, memoryContext: String) async throws -> String {
+    private func requestAnswer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String?, memoryContext: String, mcpContext: String) async throws -> String {
         if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow <= 90 {
             try await renew(current)
         }
@@ -463,6 +465,7 @@ struct SessionVault {
         An app change, silence or task completion means wait for the next instruction, never hang up unless explicitly asked.
         """
         if !memoryContext.isEmpty { context += "\n\n" + memoryContext }
+        if !mcpContext.isEmpty { context += "\n\n" + mcpContext }
         var session: [String:Any] = ["type":"skydive","computer":computer,"context":context]
         if let trimmed = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
             session["input"] = [[
