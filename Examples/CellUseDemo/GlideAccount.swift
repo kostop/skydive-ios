@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -137,6 +138,41 @@ struct SessionVault {
     private(set) var lastConnectionError = ""
     private(set) var lastHTTPStatus: Int? = nil
     var signedIn: Bool { session != nil }
+
+    /// Stable, non-secret hash identifying the currently signed-in ChatGPT account
+    /// so recent session context is isolated across accounts while surviving OAuth refresh.
+    var contextScopeKey: String? {
+        guard let session else { return nil }
+        if let accountID = session.accountID?.trimmingCharacters(in: .whitespacesAndNewlines), !accountID.isEmpty {
+            return Self.hashScope("acct:" + accountID)
+        }
+        if let jwtScope = Self.jwtScope(from: session.access) {
+            return Self.hashScope(jwtScope)
+        }
+        return nil
+    }
+
+    private static func jwtScope(from token: String) -> String? {
+        let parts = token.split(separator: ".")
+        guard parts.count == 3 else { return nil }
+        var payload = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while payload.count % 4 != 0 { payload += "=" }
+        guard let bytes = Data(base64Encoded: payload),
+              let fields = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return nil }
+        if let accountID = (fields["https://api.openai.com/auth"] as? [String: Any])?["chatgpt_account_id"] as? String,
+           !accountID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "acct:" + accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let sub = fields["sub"] as? String, !sub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "sub:" + sub.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
+    private static func hashScope(_ value: String) -> String {
+        let digest = SHA256.hash(data: Data(value.utf8))
+        return "acct_" + digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
 
     private func post(_ path: String, _ values: [String:String], form: Bool = false) async throws -> [String:Any]? {
         var request = URLRequest(url: URL(string: issuer + path)!, timeoutInterval: 18)
@@ -349,10 +385,10 @@ struct SessionVault {
         request.setValue(session.accountID,forHTTPHeaderField:"ChatGPT-Account-Id")
     }
 
-    func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String? = nil) async throws -> String {
+    func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String? = nil, memoryContext: String = "") async throws -> String {
         do {
             let sdp = try await requestAnswer(sdp,width:width,height:height,
-                pairedLaunchAvailable:pairedLaunchAvailable,initialPrompt:initialPrompt)
+                pairedLaunchAvailable:pairedLaunchAvailable,initialPrompt:initialPrompt,memoryContext:memoryContext)
             try Task.checkCancellation()
             lastConnectionError = ""
             lastHTTPStatus = nil
@@ -373,7 +409,7 @@ struct SessionVault {
         }
     }
 
-    private func requestAnswer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String?) async throws -> String {
+    private func requestAnswer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool, initialPrompt: String?, memoryContext: String) async throws -> String {
         if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow <= 90 {
             try await renew(current)
         }
@@ -400,7 +436,7 @@ struct SessionVault {
         Prefer direct launch [[skydive:...]] or Spotlight from Home for an off-screen app instead of paging through icons.
         Verify the final placement when rearranging icons, and use Home to finish editing if needed.
         """
-        var session: [String:Any] = ["type":"skydive","computer":computer,"context":"""
+        var context = """
         You control an iPhone screen that starts at \(width)x\(height) pixels and may rotate to landscape; always use the coordinate space of the latest frame. Wait for the user's spoken or typed instruction (including text prompts sent via input.text.append or initial session input).
         You start inside Skydive on its listening screen. Do nothing until you receive an instruction. Never tap Skydive's own Pause/Stop controls on the listening screen; leave Skydive via [[skydive:...]], Home, or Spotlight.
         \(launch)
@@ -425,7 +461,9 @@ struct SessionVault {
         This is a continuous voice and text-prompt session. Listen for corrections and use the latest request.
         Respond only to requests directed to you. Ignore nearby conversation, TV, music, and echoes of your own replies.
         An app change, silence or task completion means wait for the next instruction, never hang up unless explicitly asked.
-        """]
+        """
+        if !memoryContext.isEmpty { context += "\n\n" + memoryContext }
+        var session: [String:Any] = ["type":"skydive","computer":computer,"context":context]
         if let trimmed = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
             session["input"] = [[
                 "type": "message",

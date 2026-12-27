@@ -1,5 +1,6 @@
 import CellUse
 import CellUseRuntime
+import PhoneProbeCore
 import SwiftUI
 import SafariServices
 import UIKit
@@ -40,6 +41,7 @@ struct GlideHome: View {
     @State private var problem = ""
     @State private var showReply = false
     @State private var inbox = ReplyInbox.shared
+    @State private var memory = SkydiveMemoryStore.shared
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var textSize
@@ -179,6 +181,21 @@ struct GlideHome: View {
                     .animation(reduceMotion ? nil : .easeInOut(duration:0.2),value:subtitle)
                     .font(.body).lineSpacing(3).foregroundStyle(ink.opacity(0.73))
                     .frame(maxWidth:320).fixedSize(horizontal:false,vertical:true).padding(.top,12)
+                if account.signedIn && !live.active && reconnect == nil && memory.hasActiveMemory(forAccount:account.contextScopeKey) {
+                    let recentCount = memory.visibleTurns(forAccount:account.contextScopeKey).count
+                    Label {
+                        if memory.continuityEnabled && recentCount > 0 {
+                            Text("Memory active · \(recentCount) recent turns")
+                        } else {
+                            Text("Long-term memory active")
+                        }
+                    } icon: {
+                        Image(systemName:"brain")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top,8)
+                }
                 if live.note != nil && !live.quietInput {
                     Button("Read full message") {
                         if let saved = inbox.items.first, saved.note == live.note { inbox.open(saved.id) }
@@ -300,6 +317,9 @@ struct GlideHome: View {
         .onChange(of:account.signedIn) { _, signedIn in
             if !signedIn { inbox.presented = false; inbox.clear() }
         }
+        .onChange(of:account.contextScopeKey) { _, scopeKey in
+            if let scopeKey { memory.syncAccount(scopeKey) }
+        }
         .sheet(isPresented:$inbox.presented) { ReplyHistory(live:live,inbox:inbox) }
         .sheet(isPresented:$showReply) {
             NavigationStack {
@@ -314,7 +334,7 @@ struct GlideHome: View {
             }.presentationDetents([.medium,.large])
         }
         .sheet(isPresented:$settings) {
-            SkydiveSettings(model:model,account:account,live:live,diagnostics:live.diagnostics,mcp:mcp)
+            SkydiveSettings(model:model,account:account,live:live,diagnostics:live.diagnostics,mcp:mcp,memory:memory)
                 .onDisappear { if !account.signedIn { problem = "" } }
         }
         .sheet(isPresented:$setup) {
@@ -356,12 +376,13 @@ struct GlideHome: View {
             Text("When you tap Start or run the Start Skydive shortcut, your screen and microphone, including visible notifications, will stream to OpenAI. Sharing continues when you return here until you tap Pause or Stop.")
         }
         .task {
+            memory.syncAccount(account.contextScopeKey)
             mcp.attach(model:model,account:account,live:live)
         }
         .onChange(of:SkydiveLaunch.shared.pending,initial:true) { _,_ in handleShortcut() }
         .onChange(of:phase) { _, phase in
             if phase == .background { reconnect?.cancel(); live.background(true) }
-            if phase == .active { account.restoreIfNeeded(); live.background(false) }
+            if phase == .active { account.restoreIfNeeded(); memory.syncAccount(account.contextScopeKey); live.background(false) }
             model.sceneChanged(isBackground:phase == .background, streamingAudio:live.streaming)
             if phase == .active { handleShortcut() }
         }
@@ -389,6 +410,7 @@ private struct SkydiveSettings: View {
     let live: GlideLive
     let diagnostics: GlideDiagnostics
     let mcp: SkydiveMCPServer
+    let memory: SkydiveMemoryStore
     @Environment(\.dismiss) private var dismiss
     @AppStorage("skydive.shareConsent.v2") private var consent = true
     @AppStorage("launch.disabled") private var launchDisabled = false
@@ -426,6 +448,14 @@ private struct SkydiveSettings: View {
                     }
                     NavigationLink { SkydiveKeyboardSetup() } label: {
                         Label("Skydive Keyboard",systemImage:"keyboard")
+                    }
+                    NavigationLink { SkydiveMemorySettings(memory:memory,accountKey:account.contextScopeKey) } label: {
+                        HStack {
+                            Label("Memory & context",systemImage:"brain")
+                            Spacer()
+                            Text(memory.hasActiveMemory(forAccount:account.contextScopeKey) ? "Active" : (memory.continuityEnabled ? "On" : "Off"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     NavigationLink { SkydiveMCPSettings(mcp:mcp) } label: {
                         HStack {
@@ -532,15 +562,189 @@ private struct SkydiveSettings: View {
             }
             .confirmationDialog("Sign out of Skydive?",isPresented:$confirmSignOut,titleVisibility:.visible) {
                 Button("Sign out",role:.destructive) {
-                    do { try account.logout(); consent = false; dismiss() }
-                    catch { logoutError = true }
+                    // Only block sign-out when loaded recent turns exist and cannot be cleared on disk;
+                    // corrupt/unreadable storage or empty turns must never trap sign-out.
+                    memory.load()
+                    if memory.isLoaded && (!memory.turns.isEmpty || memory.hasUnsavedChanges) {
+                        guard memory.clearRecentContext() else {
+                            logoutError = true
+                            return
+                        }
+                    } else if memory.isLoaded {
+                        _ = memory.clearRecentContext()
+                    }
+                    do {
+                        try account.logout()
+                        live.stop()
+                        consent = false
+                        dismiss()
+                    } catch { logoutError = true }
                 }
+            } message: {
+                Text("Recent context will be cleared. Long-term preferences will stay on this iPhone.")
             }
             .alert("Couldn’t sign out",isPresented:$logoutError) {
                 Button("OK",role:.cancel) {}
             } message: { Text("Unlock your iPhone and try again.") }
         }
         .multilineTextAlignment(.leading)
+    }
+}
+
+private struct SkydiveMemorySettings: View {
+    let memory: SkydiveMemoryStore
+    let accountKey: String?
+    @State private var instructionsDraft: String
+    @State private var quickNote = ""
+    @State private var confirmClearRecent = false
+    @State private var confirmClearPreferences = false
+    @State private var confirmResetStorage = false
+    @FocusState private var editorFocused: Bool
+
+    init(memory: SkydiveMemoryStore, accountKey: String? = nil) {
+        self.memory = memory
+        self.accountKey = accountKey
+        _instructionsDraft = State(initialValue:memory.customInstructions)
+    }
+
+    private var visibleTurns: [SkydiveMemoryTurn] {
+        memory.visibleTurns(forAccount:accountKey)
+    }
+
+    private var canEditRecentContext: Bool {
+        memory.canAccessRecentTurns(forAccount:accountKey)
+    }
+
+    private var canAddNote: Bool {
+        canEditRecentContext && !SkydiveMemoryFormatter.sanitize(quickNote,maxChars:SkydiveMemoryFormatter.maxTurnChars).isEmpty
+    }
+
+    private func addNote() {
+        if canAddNote, memory.addManualNote(quickNote,accountKey:accountKey) { quickNote = "" }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Continue previous context",isOn:Binding(
+                    get:{ memory.continuityEnabled },set:memory.setContinuityEnabled
+                ))
+                if !canEditRecentContext && memory.isLoaded {
+                    Text("Sign in to view or edit account session context.").foregroundStyle(.secondary)
+                } else if visibleTurns.isEmpty {
+                    Text("No recent context").foregroundStyle(.secondary)
+                }
+                ForEach(visibleTurns) { turn in
+                    VStack(alignment:.leading,spacing:6) {
+                        HStack {
+                            Text(turn.role == .user ? "User" : "Assistant")
+                                .fontWeight(.semibold)
+                                .padding(.horizontal,7).padding(.vertical,2)
+                                .background(.quaternary,in:Capsule())
+                            Spacer()
+                            Text(turn.timestamp,format:.dateTime.month(.abbreviated).day().hour().minute())
+                                .foregroundStyle(.secondary)
+                        }.font(.caption)
+                        Text(verbatim:turn.text).font(.subheadline).privacySensitive()
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
+                }.onDelete { offsets in
+                    memory.removeTurns(at:offsets,accountKey:accountKey)
+                }
+                if !visibleTurns.isEmpty {
+                    Button("Clear recent context",role:.destructive) { confirmClearRecent = true }
+                }
+            } header: {
+                Text("Session continuity")
+            } footer: {
+                Text("When enabled, Skydive saves recent prompts and replies on this iPhone and shares them with OpenAI as background for new sessions, even after a restart. Turning it off pauses recording and sharing without deleting saved turns.")
+            }
+            Section {
+                ZStack(alignment:.topLeading) {
+                    TextEditor(text:Binding(get:{ instructionsDraft },set:{ value in
+                        instructionsDraft = String(value.prefix(SkydiveMemoryFormatter.maxCustomInstructionsChars))
+                        memory.setCustomInstructions(instructionsDraft)
+                    }))
+                        .focused($editorFocused)
+                        .frame(minHeight:140)
+                        .accessibilityLabel("Standing preferences")
+                        .privacySensitive()
+                    if instructionsDraft.isEmpty {
+                        Text("E.g. Reply in English and keep summaries brief.")
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal,5).padding(.top,8)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+                Text("\(instructionsDraft.count) / \(SkydiveMemoryFormatter.maxCustomInstructionsChars)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(maxWidth:.infinity,alignment:.trailing)
+                if !memory.customInstructions.isEmpty {
+                    Button("Clear long-term memory",role:.destructive) { confirmClearPreferences = true }
+                }
+            } header: {
+                Text("Long-term memory")
+            } footer: {
+                Text("Skydive shares these standing preferences with OpenAI when a session starts. They stay on this iPhone when you sign out.")
+            }
+            Section {
+                HStack {
+                    TextField("Add a context note for next session…",text:$quickNote)
+                        .submitLabel(.done)
+                        .onSubmit { addNote() }
+                        .disabled(!canEditRecentContext)
+                        .privacySensitive()
+                    Button("Add") { addNote() }
+                        .buttonStyle(.borderless)
+                        .disabled(!canAddNote)
+                }
+            } header: {
+                Text("Quick note")
+            } footer: {
+                if !canEditRecentContext && memory.isLoaded {
+                    Text("Sign in to add session context notes without mixing accounts.")
+                } else if !memory.continuityEnabled {
+                    Text("Turn on session continuity to include your note in a new session.")
+                }
+            }
+            if memory.storageError {
+                Section {
+                    Label("Couldn’t read or save memory. Unlock your iPhone and try again, or reset unreadable memory storage.",systemImage:"exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("Reset memory storage",role:.destructive) { confirmResetStorage = true }
+                }
+            }
+        }
+        .navigationTitle("Memory & context")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            memory.syncAccount(accountKey)
+            if !editorFocused { instructionsDraft = memory.customInstructions }
+        }
+        .toolbar {
+            ToolbarItemGroup(placement:.keyboard) {
+                if editorFocused {
+                    Spacer()
+                    Button("Done") { editorFocused = false }
+                }
+            }
+        }
+        .confirmationDialog("Clear recent context?",isPresented:$confirmClearRecent,titleVisibility:.visible) {
+            Button("Clear recent context",role:.destructive) { memory.clearRecentContext() }
+        }
+        .confirmationDialog("Clear long-term memory?",isPresented:$confirmClearPreferences,titleVisibility:.visible) {
+            Button("Clear long-term memory",role:.destructive) {
+                memory.clearLongTermMemory()
+                instructionsDraft = memory.customInstructions
+            }
+        }
+        .confirmationDialog("Reset memory storage?",isPresented:$confirmResetStorage,titleVisibility:.visible) {
+            Button("Reset memory storage",role:.destructive) {
+                if memory.clearAll() { instructionsDraft = memory.customInstructions }
+            }
+        } message: {
+            Text("Deletes the local memory file on this iPhone so memory and context can start fresh.")
+        }
     }
 }
 

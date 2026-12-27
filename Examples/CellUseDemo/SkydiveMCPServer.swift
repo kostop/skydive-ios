@@ -571,8 +571,13 @@ final class SkydiveMCPServer {
         }
         let keyboard = SkydiveKeyboardBridge.shared.diagnostics()
         let appleKeyboards = CellUseRuntime.appleKeyboardsInfo()
+        let memory = SkydiveMemoryStore.shared
+        memory.syncAccount(account.contextScopeKey)
         var payload: [String: Any] = [
             "signedIn": account.signedIn,
+            "memoryContinuityEnabled": memory.continuityEnabled,
+            "memoryTurnsCount": memory.visibleTurns(forAccount: account.contextScopeKey).count,
+            "hasLongTermMemory": !memory.customInstructions.isEmpty,
             "lastUsageError": account.lastUsageError,
             "lastConnectionError": account.lastConnectionError,
             "lastFailureDetail": live.lastFailureDetail,

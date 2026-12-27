@@ -150,6 +150,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var pendingInitialPrompt: String?
     private var sessionReadyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var pendingInputAcks: [String: CheckedContinuation<Void, Error>] = [:]
+    @ObservationIgnored private var pendingAssistantTranscripts: [String: (text: String, date: Date)] = [:]
+    @ObservationIgnored private var pendingAssistantTranscriptOrder: [String] = []
     private var lastHelp: (text:String, time:Double)?
     private var lastServerReplyAt = -Double.infinity
     private var noteExpiry: Task<Void,Never>?
@@ -559,6 +561,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         needsUnmute = false
         active = false; connected = false; sessionReady = false; generation = UUID()
         armed = false; paused = false; pendingInitialPrompt = nil
+        pendingAssistantTranscripts.removeAll()
+        pendingAssistantTranscriptOrder.removeAll()
         resolveSessionReadyWaiters(false)
         failAllInputAcks(GlideError(reason.isEmpty ? "Session ended." : reason))
         idleWatchdog?.cancel(); idleWatchdog = nil
@@ -602,6 +606,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             message = "Skydive couldn’t read your screen."; return
         }
         active = true; sessionReady = false; micMuted = muteMic; pendingInitialPrompt = initialPrompt
+        pendingAssistantTranscripts.removeAll()
+        pendingAssistantTranscriptOrder.removeAll()
         message = "Connecting…"; device = session
         lastFailureDetail = ""
         actionInFlight = false
@@ -729,6 +735,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             "submission_id": submissionID,
         ]
         let data = try JSONSerialization.data(withJSONObject: payload)
+        let submittedIn = generation
+        let submittedAt = Date()
+        let accountKey = usageAccount?.contextScopeKey
         noteUserActivity(source: "keyboard")
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -751,6 +760,12 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 guard let self, let pending = self.pendingInputAcks.removeValue(forKey: eventID) else { return }
                 pending.resume(throwing: CancellationError())
             }
+        }
+        if generation == submittedIn {
+            SkydiveMemoryStore.shared.record(
+                role: .user, text: trimmed, source: "typed", date: submittedAt,
+                accountKey: accountKey ?? usageAccount?.contextScopeKey
+            )
         }
         noteUserActivity(source: "keyboard")
         return eventID
@@ -816,7 +831,11 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         try await pc.setLocalDescription(offer)
         for _ in 0..<150 where pc.iceGatheringState != .complete { try await Task.sleep(for:.milliseconds(20)) }
         try Task.checkCancellation()
-        let answer = try await account.answer(pc.localDescription?.sdp ?? offer.sdp,width:cursor.width,height:cursor.height,pairedLaunchAvailable:skydive_launch_available(),initialPrompt:initialPrompt)
+        let answer = try await account.answer(
+            pc.localDescription?.sdp ?? offer.sdp, width: cursor.width, height: cursor.height,
+            pairedLaunchAvailable: skydive_launch_available(), initialPrompt: initialPrompt,
+            memoryContext: SkydiveMemoryStore.shared.promptContextSection(forAccount: account.contextScopeKey)
+        )
         try Task.checkCancellation()
         try await pc.setRemoteDescription(RTCSessionDescription(type:.answer,sdp:answer))
         for _ in 0..<750 where data.readyState != .open { try await Task.sleep(for:.milliseconds(20)) }
@@ -830,6 +849,11 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         diagnostics.connected()
         lastFailureDetail = ""
         connected = true
+        if let initialPrompt, !initialPrompt.isEmpty {
+            SkydiveMemoryStore.shared.record(
+                role: .user, text: initialPrompt, source: "initial", accountKey: account.contextScopeKey
+            )
+        }
         resume(model, allowBackground: micMuted)
         try Task.checkCancellation()
         var renderer = SkydiveRenderer(width:cursor.width,height:cursor.height)
@@ -966,6 +990,40 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         stop("Channel closed.", .channelClosed)
     }
 
+    private func deliverReply(_ reply: SessionNote, arrival: Double) {
+        let date = Date()
+        display(reply,arrival:arrival)
+        ReplyInbox.shared.receive(SavedReply(id:UUID(),date:date,note:reply))
+        if !Task.isCancelled {
+            SkydiveMemoryStore.shared.record(
+                role: .assistant, text: reply.text, source: "reply", date: date,
+                accountKey: usageAccount?.contextScopeKey
+            )
+        }
+    }
+
+    private func bufferAssistantTranscript(_ transcript: String, for responseID: String) {
+        if let existing = pendingAssistantTranscripts[responseID] {
+            pendingAssistantTranscripts[responseID] = (existing.text + "\n" + transcript, existing.date)
+        } else {
+            pendingAssistantTranscripts[responseID] = (transcript, Date())
+            pendingAssistantTranscriptOrder.append(responseID)
+            while pendingAssistantTranscriptOrder.count > 16 {
+                let oldest = pendingAssistantTranscriptOrder.removeFirst()
+                pendingAssistantTranscripts.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    private func finalizeAssistantTranscript(for responseID: String, completed: Bool) {
+        pendingAssistantTranscriptOrder.removeAll { $0 == responseID }
+        guard let entry = pendingAssistantTranscripts.removeValue(forKey: responseID), completed else { return }
+        SkydiveMemoryStore.shared.record(
+            role: .assistant, text: entry.text, source: "voice", date: entry.date,
+            accountKey: usageAccount?.contextScopeKey
+        )
+    }
+
     private func receiveFastFeedback(_ feedback: FastFeedback, arrival: Double) {
         guard active else { return }
         switch feedback {
@@ -979,8 +1037,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             func flushReply() {
                 guard let reply = batchReply else { return }
                 batchReply = nil
-                display(reply,arrival:arrival)
-                ReplyInbox.shared.receive(SavedReply(id:UUID(),date:Date(),note:reply))
+                deliverReply(reply,arrival:arrival)
             }
             defer { flushReply() }
             let allowed = streaming && arrival >= acceptingNotesSince
@@ -1107,6 +1164,27 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         case "computer.commands":
             noteUserActivity(source: "action", at: arrival)
             diagnostics.batch()
+        case "conversation.item.input_audio_transcription.completed":
+            if let transcript = event["transcript"] as? String, !transcript.isEmpty {
+                SkydiveMemoryStore.shared.record(
+                    role: .user, text: transcript, source: "voice", accountKey: usageAccount?.contextScopeKey
+                )
+            }
+            return
+        case "response.audio_transcript.done", "response.output_audio_transcript.done":
+            if let responseID = event["response_id"] as? String, !responseID.isEmpty,
+               let transcript = event["transcript"] as? String, !transcript.isEmpty {
+                bufferAssistantTranscript(transcript, for: responseID)
+            }
+            return
+        case "response.done":
+            let response = event["response"] as? [String: Any]
+            let responseID = (response?["id"] as? String) ?? (event["response_id"] as? String)
+            let status = response?["status"] as? String
+            if let responseID, !responseID.isEmpty {
+                finalizeAssistantTranscript(for: responseID, completed: status == "completed")
+            }
+            return
         default: return
         }
         var results = [[String:Any]]()
@@ -1115,8 +1193,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         func flushReply() {
             guard let reply = batchReply else { return }
             batchReply = nil
-            display(reply,arrival:arrival)
-            ReplyInbox.shared.receive(SavedReply(id:UUID(),date:Date(),note:reply))
+            deliverReply(reply,arrival:arrival)
         }
         defer { flushReply() }
         for (index,item) in updates.enumerated() {
