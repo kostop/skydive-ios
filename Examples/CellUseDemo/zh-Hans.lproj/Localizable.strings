@@ -907,3 +907,7 @@
 "Unknown app alias. Press Home and use Spotlight instead." = "未知应用别名。请返回主屏幕并使用聚焦搜索打开。";
 "Sharing screen with OpenAI" = "正在向 OpenAI 共享屏幕";
 "Stop the session to delete local reports." = "请先停止当前会话，再删除本地报告。";
+"Multi-tap" = "连点";
+"Long press" = "长按";
+"Key press" = "按键";
+"Shortcut" = "快捷键";

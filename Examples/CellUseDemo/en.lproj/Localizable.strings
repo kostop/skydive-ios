@@ -907,3 +907,7 @@
 "Unknown app alias. Press Home and use Spotlight instead." = "Unknown app alias. Press Home and use Spotlight instead.";
 "Sharing screen with OpenAI" = "Sharing screen with OpenAI";
 "Stop the session to delete local reports." = "Stop the session to delete local reports.";
+"Multi-tap" = "Multi-tap";
+"Long press" = "Long press";
+"Key press" = "Key press";
+"Shortcut" = "Shortcut";

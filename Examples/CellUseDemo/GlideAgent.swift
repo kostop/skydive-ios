@@ -97,8 +97,12 @@ actor GlideAgent: PhoneAgent {
             } else {
                 let label: String = switch action {
                 case .tap: String(localized: "Tap", bundle: .skydive, locale: .skydive)
+                case .multiTap: String(localized: "Multi-tap", bundle: .skydive, locale: .skydive)
+                case .longPress: String(localized: "Long press", bundle: .skydive, locale: .skydive)
                 case .swipe: String(localized: "Swipe", bundle: .skydive, locale: .skydive)
                 case .typeText: String(localized: "Type text", bundle: .skydive, locale: .skydive)
+                case .key: String(localized: "Key press", bundle: .skydive, locale: .skydive)
+                case .shortcut: String(localized: "Shortcut", bundle: .skydive, locale: .skydive)
                 case .wait: String(localized: "Wait", bundle: .skydive, locale: .skydive)
                 case .finish: String(localized: "Finish", bundle: .skydive, locale: .skydive)
                 }
