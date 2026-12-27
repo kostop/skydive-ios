@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import Foundation
 
 public struct PhonePairedDevice: Equatable, Identifiable, Sendable {
@@ -13,21 +14,21 @@ public enum PhoneSetupIssue: Error, Equatable, Sendable {
 
     public var message: String {
         switch self {
-        case .tunnel: "Approve the app's VPN connection and try again. Check the embedded extension's signing if it cannot start."
-        case .pairing: "Pair this iPhone in Settings, then return to the app."
-        case .developerMode: "Enable Developer Mode in Settings > Privacy & Security and complete the restart prompts."
-        case .unlockPhone: "Unlock the iPhone and try again."
-        case .prepareServices: "Prepare this iPhone's developer services with a compatible desktop tool, then reconnect."
-        case .localNetwork: "Allow local-network access for this app in Settings."
-        case .unreachable: "Keep the iPhone awake with Wi-Fi enabled and reconnect the local tunnel."
-        case .anotherSession: "Close the other device-control session and try again."
-        case .incompatibleRuntime: "Use a runtime build compatible with this iOS version."
-        case .screenUnavailable: "A fresh screenshot is not available. Reconnect with the phone awake."
-        case .inputUnavailable: "The screen is connected, but input is not ready. Reconnect the session."
-        case .portraitRequired: "Keep the iPhone in portrait orientation."
-        case .connectionLost: "The session ended. Connect again to start a new session."
-        case .invalidSelection: "Select a device from this app's saved pairings."
-        case .failed: "Connection setup failed. Try connecting again."
+        case .tunnel: NSLocalizedString("Approve the app's VPN connection and try again. Check the embedded extension's signing if it cannot start.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .pairing: NSLocalizedString("Pair this iPhone in Settings, then return to the app.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .developerMode: NSLocalizedString("Enable Developer Mode in Settings > Privacy & Security and complete the restart prompts.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .unlockPhone: NSLocalizedString("Unlock the iPhone and try again.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .prepareServices: NSLocalizedString("Prepare this iPhone's developer services with a compatible desktop tool, then reconnect.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .localNetwork: NSLocalizedString("Allow local-network access for this app in Settings.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .unreachable: NSLocalizedString("Keep the iPhone awake with Wi-Fi enabled and reconnect the local tunnel.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .anotherSession: NSLocalizedString("Close the other device-control session and try again.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .incompatibleRuntime: NSLocalizedString("Use a runtime build compatible with this iOS version.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .screenUnavailable: NSLocalizedString("A fresh screenshot is not available. Reconnect with the phone awake.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .inputUnavailable: NSLocalizedString("The screen is connected, but input is not ready. Reconnect the session.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .portraitRequired: NSLocalizedString("Keep the iPhone in portrait orientation.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .connectionLost: NSLocalizedString("The session ended. Connect again to start a new session.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .invalidSelection: NSLocalizedString("Select a device from this app's saved pairings.", bundle: .skydive, comment: "Phone setup error shown to the user.")
+        case .failed: NSLocalizedString("Connection setup failed. Try connecting again.", bundle: .skydive, comment: "Phone setup error shown to the user.")
         }
     }
 }

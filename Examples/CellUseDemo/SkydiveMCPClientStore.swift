@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import PhoneProbeCore
 import Security
+import SkydiveLocalization
 
 private enum RemoteMCPKeychain {
     private static var query: [String: Any] {
@@ -43,16 +44,16 @@ private enum RemoteMCPClientError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .disabled: "Enable EveryInfra / MCP tools first."
-        case .missingKey: "Save an MCP API key first."
-        case .invalidEndpoint: "Use HTTPS for remote endpoints and HTTP only on loopback. Keep credentials out of the URL."
-        case .invalidResponse: "The MCP server didn’t return an HTTP response."
-        case .unsupportedVersion: "This MCP server requires a different protocol version."
-        case .responseTooLarge: "The MCP server response is too large. Try requesting less data."
-        case .network: "Couldn’t reach the MCP server. Check the endpoint and your connection."
-        case .timeout: "The MCP server didn’t respond in time."
-        case .http(401), .http(403): "The MCP server denied access. Check the saved API key and its permissions."
-        case let .http(status): "The MCP server returned HTTP \(status)."
+        case .disabled: String(localized: "Enable EveryInfra / MCP tools first.", bundle: .skydive, locale: .skydive)
+        case .missingKey: String(localized: "Save an MCP API key first.", bundle: .skydive, locale: .skydive)
+        case .invalidEndpoint: String(localized: "Use HTTPS for remote endpoints and HTTP only on loopback. Keep credentials out of the URL.", bundle: .skydive, locale: .skydive)
+        case .invalidResponse: String(localized: "The MCP server didn’t return an HTTP response.", bundle: .skydive, locale: .skydive)
+        case .unsupportedVersion: String(localized: "This MCP server requires a different protocol version.", bundle: .skydive, locale: .skydive)
+        case .responseTooLarge: String(localized: "The MCP server response is too large. Try requesting less data.", bundle: .skydive, locale: .skydive)
+        case .network: String(localized: "Couldn’t reach the MCP server. Check the endpoint and your connection.", bundle: .skydive, locale: .skydive)
+        case .timeout: String(localized: "The MCP server didn’t respond in time.", bundle: .skydive, locale: .skydive)
+        case .http(401), .http(403): String(localized: "The MCP server denied access. Check the saved API key and its permissions.", bundle: .skydive, locale: .skydive)
+        case let .http(status): String(localized: "The MCP server returned HTTP \(status).", bundle: .skydive, locale: .skydive)
         }
     }
 }
@@ -270,7 +271,7 @@ private enum RemoteMCPHTTP {
             defaults.removeObject(forKey: Self.serverNameKey)
             defaults.removeObject(forKey: Self.toolsKey)
             defaults.set(false, forKey: Self.enabledKey)
-            lastError = "The saved URL was unsafe and was reset. Verify the endpoint before using MCP."
+            lastError = String(localized: "The saved URL was unsafe and was reset. Verify the endpoint before using MCP.", bundle: .skydive, locale: .skydive)
         }
     }
 
@@ -291,7 +292,7 @@ private enum RemoteMCPHTTP {
         UserDefaults.standard.set(endpointURLString, forKey: Self.endpointKey)
         clearCatalog()
         clearRecentCalls()
-        statusMessage = "MCP endpoint updated."
+        statusMessage = String(localized: "MCP endpoint updated.", bundle: .skydive, locale: .skydive)
         return true
     }
 
@@ -304,7 +305,7 @@ private enum RemoteMCPHTTP {
             default: false
             }
         }) else {
-            lastError = "Enter a valid MCP API key without spaces."
+            lastError = String(localized: "Enter a valid MCP API key without spaces.", bundle: .skydive, locale: .skydive)
             return false
         }
         guard Self.validatedEndpoint(endpointURLString, key: key) != nil else {
@@ -312,11 +313,11 @@ private enum RemoteMCPHTTP {
             endpointURLString = RemoteMCPConfigValidator.defaultEveryInfraURL
             UserDefaults.standard.removeObject(forKey: Self.endpointKey)
             clearCatalog()
-            lastError = "The saved URL was unsafe and was reset. Verify the endpoint before saving your key."
+            lastError = String(localized: "The saved URL was unsafe and was reset. Verify the endpoint before saving your key.", bundle: .skydive, locale: .skydive)
             return false
         }
         guard RemoteMCPKeychain.save(key) else {
-            lastError = "Couldn’t save the API key in Keychain. Unlock your iPhone and try again."
+            lastError = String(localized: "Couldn’t save the API key in Keychain. Unlock your iPhone and try again.", bundle: .skydive, locale: .skydive)
             return false
         }
         if enabled { invalidateConnection() } else { enabled = true }
@@ -324,7 +325,7 @@ private enum RemoteMCPHTTP {
         clearRecentCalls()
         setCredentialBlocked(false)
         apiKeyHint = RemoteMCPFormatter.maskedKeyHint(key)
-        statusMessage = "API key saved in Keychain."
+        statusMessage = String(localized: "API key saved in Keychain.", bundle: .skydive, locale: .skydive)
         return true
     }
 
@@ -337,11 +338,11 @@ private enum RemoteMCPHTTP {
         setCredentialBlocked(true)
         guard RemoteMCPKeychain.clear() else {
             if enabled { enabled = false }
-            lastError = "Couldn’t remove the API key from Keychain. Unlock your iPhone and try again."
+            lastError = String(localized: "Couldn’t remove the API key from Keychain. Unlock your iPhone and try again.", bundle: .skydive, locale: .skydive)
             return false
         }
         setCredentialBlocked(false)
-        statusMessage = "API key removed."
+        statusMessage = String(localized: "API key removed.", bundle: .skydive, locale: .skydive)
         return true
     }
 
@@ -390,7 +391,7 @@ private enum RemoteMCPHTTP {
         guard !refreshingTools else { return }
         let expectedRevision = revision
         refreshingTools = true
-        statusMessage = "Connecting to MCP server…"
+        statusMessage = String(localized: "Connecting to MCP server…", bundle: .skydive, locale: .skydive)
         lastError = ""
         defer { if revision == expectedRevision { refreshingTools = false } }
         do {
@@ -426,7 +427,7 @@ private enum RemoteMCPHTTP {
                     optionalParams: tool.optionalParams.filter { !includesCredential($0) })
             }
             persistTools(safeTools, server: server ?? defaultServerName)
-            statusMessage = "Connected. \(safeTools.count) tools refreshed."
+            statusMessage = String(localized: "Connected. \(safeTools.count) tools refreshed.", bundle: .skydive, locale: .skydive)
         } catch {
             guard revision == expectedRevision, !Task.isCancelled else { return }
             statusMessage = ""
@@ -457,8 +458,15 @@ private enum RemoteMCPHTTP {
 
     static func safeMessage(for error: Error) -> String {
         if let error = error as? RemoteMCPClientError { return error.localizedDescription }
-        if let error = error as? RemoteMCPProtocolError { return error.localizedDescription }
-        return "Couldn’t complete the MCP request."
+        if let error = error as? RemoteMCPProtocolError {
+            switch error {
+            case .invalidArguments: return String(localized: "MCP tool arguments must be a JSON object of at most 8192 bytes.", bundle: .skydive, locale: .skydive)
+            case .invalidResponse: return String(localized: "The MCP server returned an unexpected response.", bundle: .skydive, locale: .skydive)
+            case .sessionExpired: return String(localized: "The MCP server session expired.", bundle: .skydive, locale: .skydive)
+            case let .rpc(code): return code.map { String(localized: "The MCP server returned a JSON-RPC error (\($0)).", bundle: .skydive, locale: .skydive) } ?? String(localized: "The MCP server returned a JSON-RPC error.", bundle: .skydive, locale: .skydive)
+            }
+        }
+        return String(localized: "Couldn’t complete the MCP request.", bundle: .skydive, locale: .skydive)
     }
 
     private func requestContext() throws -> RequestContext {
@@ -625,7 +633,7 @@ private enum RemoteMCPHTTP {
     }
 
     private func recordCall(_ name: String, result: RemoteMCPCallResult, key: String) {
-        let preview = result.text.isEmpty ? "No text returned." : String(result.text.prefix(240))
+        let preview = result.text.isEmpty ? String(localized: "No text returned.", bundle: .skydive, locale: .skydive) : String(result.text.prefix(240))
         recentCalls.insert(RecentCall(toolName: RemoteMCPFormatter.sanitizedText(name, redacting: key), isError: result.isError, preview: preview), at: 0)
         if recentCalls.count > 20 { recentCalls.removeLast() }
     }

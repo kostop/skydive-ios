@@ -1,4 +1,5 @@
 import Foundation
+import SkydiveLocalization
 
 // Plain text only. Only the bounded preview goes into a Live Activity.
 // Never pass these strings to input delivery or the diagnostic recorder.
@@ -32,7 +33,7 @@ struct SessionNote: Codable, Hashable, Sendable {
     }
 
     func islandPreview(hidden: Bool) -> SessionNote {
-        if hidden && needsAlert { return SessionNote(kind,"Message") ?? preview }
+        if hidden && needsAlert { return SessionNote(kind,String(localized: "Message", bundle: SkydiveLanguage.bundle, locale: SkydiveLanguage.current.locale)) ?? preview }
         return preview
     }
 
@@ -89,33 +90,37 @@ struct SavedReply: Identifiable, Codable, Hashable, Sendable {
 enum ControlIssue: String, Codable, Sendable {
     case screen, touch, orientation, safety, silent, muted, interrupted, disconnected, service, confirmation
 
-    var title: String {
+    var title: String { title(in: SkydiveLanguage.current) }
+
+    func title(in language: SkydiveLanguage) -> String {
         switch self {
-        case .screen: "Waiting for the screen"
-        case .touch: "Waiting for touch control"
-        case .orientation: "Rotate your iPhone"
-        case .safety: "Checking this action"
-        case .silent: "No sound detected"
-        case .muted: "Paused · Mic muted"
-        case .interrupted: "Paused · Audio interrupted"
-        case .disconnected: "Phone disconnected"
-        case .service: "Connection lost"
-        case .confirmation: "Confirmation needed"
+        case .screen: String(localized: "Waiting for the screen", bundle: language.bundle(in: .main), locale: language.locale)
+        case .touch: String(localized: "Waiting for touch control", bundle: language.bundle(in: .main), locale: language.locale)
+        case .orientation: String(localized: "Rotate your iPhone", bundle: language.bundle(in: .main), locale: language.locale)
+        case .safety: String(localized: "Checking this action", bundle: language.bundle(in: .main), locale: language.locale)
+        case .silent: String(localized: "No sound detected", bundle: language.bundle(in: .main), locale: language.locale)
+        case .muted: String(localized: "Paused · Mic muted", bundle: language.bundle(in: .main), locale: language.locale)
+        case .interrupted: String(localized: "Paused · Audio interrupted", bundle: language.bundle(in: .main), locale: language.locale)
+        case .disconnected: String(localized: "Phone disconnected", bundle: language.bundle(in: .main), locale: language.locale)
+        case .service: String(localized: "Connection lost", bundle: language.bundle(in: .main), locale: language.locale)
+        case .confirmation: String(localized: "Confirmation needed", bundle: language.bundle(in: .main), locale: language.locale)
         }
     }
 
-    var hint: String {
+    var hint: String { hint(in: SkydiveLanguage.current) }
+
+    func hint(in language: SkydiveLanguage) -> String {
         switch self {
-        case .screen: "Unlock your iPhone and keep the screen on."
-        case .touch: "If control doesn’t return, reconnect in Skydive."
-        case .orientation: "Hold your iPhone upright to continue."
-        case .safety: "Wait for the check to finish."
-        case .silent: "Check your microphone and audio input."
-        case .muted: "Open Skydive to unmute and resume."
-        case .interrupted: "Resume in Skydive when your audio is available."
-        case .disconnected: "Open Skydive to reconnect this iPhone."
-        case .service: "Check your network and start another session."
-        case .confirmation: "Review the action on your iPhone before continuing."
+        case .screen: String(localized: "Unlock your iPhone and keep the screen on.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .touch: String(localized: "If control doesn’t return, reconnect in Skydive.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .orientation: String(localized: "Hold your iPhone upright to continue.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .safety: String(localized: "Wait for the check to finish.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .silent: String(localized: "Check your microphone and audio input.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .muted: String(localized: "Open Skydive to unmute and resume.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .interrupted: String(localized: "Resume in Skydive when your audio is available.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .disconnected: String(localized: "Open Skydive to reconnect this iPhone.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .service: String(localized: "Check your network and start another session.", bundle: language.bundle(in: .main), locale: language.locale)
+        case .confirmation: String(localized: "Review the action on your iPhone before continuing.", bundle: language.bundle(in: .main), locale: language.locale)
         }
     }
 }

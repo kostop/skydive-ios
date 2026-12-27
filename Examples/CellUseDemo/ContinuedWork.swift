@@ -1,3 +1,4 @@
+import SkydiveLocalization
 @preconcurrency import BackgroundTasks
 import Foundation
 import Observation
@@ -122,7 +123,7 @@ final class ContinuedWork {
             return
         }
         let request = BGContinuedProcessingTaskRequest(identifier: id,
-            title: "cell-use", subtitle: "Checking 60 screen images")
+            title: String(localized: "cell-use", bundle: .skydive, locale: .skydive), subtitle: String(localized: "Checking 60 screen images", bundle: .skydive, locale: .skydive))
         request.strategy = .fail
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
@@ -152,7 +153,7 @@ final class ContinuedWork {
         snapshot.inputPlan = plan
         snapshot.requiresSelectedInput = true
         task.progress.totalUnitCount = Int64(progress.totalUnits)
-        task.updateTitle("cell-use", subtitle: plan == "twoTapSequence" ? "60 images plus a two-tap sequence" : "60 images plus a delayed tap and after-image")
+        task.updateTitle(String(localized: "cell-use", bundle: .skydive, locale: .skydive), subtitle: plan == "twoTapSequence" ? String(localized: "60 images plus a two-tap sequence", bundle: .skydive, locale: .skydive) : String(localized: "60 images plus a delayed tap and after-image", bundle: .skydive, locale: .skydive))
         return true
     }
 
@@ -179,7 +180,7 @@ final class ContinuedWork {
         snapshot.resolvedAgentDecisions = agentProgress.resolvedDecisions
         snapshot.agentRunnerCompleted = agentProgress.runnerCompleted
         publishProgress(task, completed: agentProgress.completedUnits, total: agentProgress.totalUnits)
-        task.updateTitle("cell-use", subtitle: "Images \(min(agentProgress.completedImages, agentProgress.targetImages))/60; decisions \(agentProgress.resolvedDecisions)/4")
+        task.updateTitle(String(localized: "cell-use", bundle: .skydive, locale: .skydive), subtitle: String(localized: "Images \(min(agentProgress.completedImages, agentProgress.targetImages))/60; decisions \(agentProgress.resolvedDecisions)/4", bundle: .skydive, locale: .skydive))
     }
 
     private func publishProgress(_ task: BGContinuedProcessingTask, completed: Int, total: Int) {
@@ -204,8 +205,15 @@ final class ContinuedWork {
         snapshot.completedImages = progress.completedImages
         snapshot.selectedInputFinished = progress.selectedInputFinished
         publishProgress(task, completed: progress.completedUnits, total: progress.totalUnits)
-        let detail = progress.requiresSelectedInput ? "\(snapshot.completedImages) images; input plan \(progress.selectedInputFinished ? "captured" : "pending")" : "Checked \(snapshot.completedImages) of 60 images"
-        task.updateTitle("cell-use", subtitle: detail)
+        let detail: String
+        if progress.requiresSelectedInput {
+            detail = progress.selectedInputFinished
+                ? String(localized: "\(snapshot.completedImages) images; input plan captured", bundle: .skydive, locale: .skydive)
+                : String(localized: "\(snapshot.completedImages) images; input plan pending", bundle: .skydive, locale: .skydive)
+        } else {
+            detail = String(localized: "Checked \(snapshot.completedImages) of 60 images", bundle: .skydive, locale: .skydive)
+        }
+        task.updateTitle(String(localized: "cell-use", bundle: .skydive, locale: .skydive), subtitle: detail)
         return progress.complete
     }
 

@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import CellUseTunnel
 import DeviceHubClient
 import DeviceHubCore
@@ -27,7 +28,7 @@ final class ProbeModel {
     }
     private(set) var evidence = ProbeEvidence()
     private(set) var devices: [DeviceSummary] = []
-    private(set) var message = "Preparing the native runtime…"
+    private(set) var message = String(localized: "Preparing the native runtime…", bundle: .skydive, locale: .skydive)
     private(set) var pairingCode: String?
     private(set) var challenge = ProbeModel.newChallenge()
     private(set) var pairing = false
@@ -48,7 +49,7 @@ final class ProbeModel {
     private(set) var lastFailure: DeviceHubError?
     private(set) var notificationsAvailable = false
     private(set) var discoveryActive = false
-    private(set) var discoveryMessage = "Discovery has not started."
+    private(set) var discoveryMessage = String(localized: "Discovery has not started.", bundle: .skydive, locale: .skydive)
     private(set) var discoveryStarts = 0
     private(set) var discoverySnapshots = 0
     private(set) var discoveryEndReason: AvailabilityObserver<[DeviceSummary]>.EndReason?
@@ -132,21 +133,21 @@ final class ProbeModel {
     var agentHint: String {
         if let agentRun {
             if agentRun.demo != "calculator" {
-                return agentRun.active ? (agentRun.demo == "swipe" ? "Armed. Open the main Settings list in portrait now. Leave it untouched for 20 seconds." : "Armed. Open a blank Notes draft with its cursor active and English (US) keyboard. Leave it untouched for 20 seconds.") : "Inspect the control result below. Reconnect for the other test."
+                return agentRun.active ? (agentRun.demo == "swipe" ? String(localized: "Armed. Open the main Settings list in portrait now. Leave it untouched for 20 seconds.", bundle: .skydive, locale: .skydive) : String(localized: "Armed. Open a blank Notes draft with its cursor active and English (US) keyboard. Leave it untouched for 20 seconds.", bundle: .skydive, locale: .skydive)) : String(localized: "Inspect the control result below. Reconnect for the other test.", bundle: .skydive, locale: .skydive)
             }
-            return agentRun.active ? (extendedRun ? "Armed. Open Calculator at 0 now and leave it untouched for 110 seconds. The first decision waits until 60 seconds." : "Armed. Open Calculator at 0 now and leave it untouched for 25 seconds.") : "Inspect the runner result below. Reconnect for a new run."
+            return agentRun.active ? (extendedRun ? String(localized: "Armed. Open Calculator at 0 now and leave it untouched for 110 seconds. The first decision waits until 60 seconds.", bundle: .skydive, locale: .skydive) : String(localized: "Armed. Open Calculator at 0 now and leave it untouched for 25 seconds.", bundle: .skydive, locale: .skydive)) : String(localized: "Inspect the runner result below. Reconnect for a new run.", bundle: .skydive, locale: .skydive)
         }
-        if selectedPoint == nil { return "Capture Calculator at 0 and select the 7 key first." }
+        if selectedPoint == nil { return String(localized: "Capture Calculator at 0 and select the 7 key first.", bundle: .skydive, locale: .skydive) }
         if extendedRun && (!continuedWork.running || ProcessInfo.processInfo.systemUptime - runStartedAt > 25) {
-            return "Start a fresh Extended run, then arm within 25 seconds."
+            return String(localized: "Start a fresh Extended run, then arm within 25 seconds.", bundle: .skydive, locale: .skydive)
         }
-        if !hasSession || evidence.ended { return "Target saved. Connect again, then arm the agent demo." }
-        if !inputReady { return "Waiting for input readiness." }
-        return "Ready for the agent demo: tap, wait, tap, finish. Open Calculator at 0 after arming."
+        if !hasSession || evidence.ended { return String(localized: "Target saved. Connect again, then arm the agent demo.", bundle: .skydive, locale: .skydive) }
+        if !inputReady { return String(localized: "Waiting for input readiness.", bundle: .skydive, locale: .skydive) }
+        return String(localized: "Ready for the agent demo: tap, wait, tap, finish. Open Calculator at 0 after arming.", bundle: .skydive, locale: .skydive)
     }
     func armAgentDemo() {
         guard canArmAgentDemo, let session, let point = selectedPoint else { message = agentHint; return }
-        if extendedRun && !continuedWork.requireAgentRun() { message = "Extended work is no longer running. Start a new run."; return }
+        if extendedRun && !continuedWork.requireAgentRun() { message = String(localized: "Extended work is no longer running. Start a new run.", bundle: .skydive, locale: .skydive); return }
         let agent = ScriptedPhoneAgent(actions: [.tap(x: point.x, y: point.y), .wait(seconds: 1),
                                                 .tap(x: point.x, y: point.y), .finish])
         armRuntime(session: session, agent: agent, provider: "ScriptedPhoneAgent.tapWaitTapFinish", demo: "calculator")
@@ -156,6 +157,13 @@ final class ProbeModel {
         !selectedGate.attempted && !selectedGate.armed && sequenceGate.stage == .idle
     }
     var glideStatus = ""
+
+    /// Discard only the last transient debug-panel status, never run evidence.
+    func refreshLanguagePresentation() {
+        guard agentRun?.active != true, !pairing, !connecting, !closing, !testing,
+              !continuedWork.running, !continuedWork.pending else { return }
+        glideStatus = ""
+    }
     func armGlide(goal: String, key: String?) {
         guard canArmControlDemo, let session else { return }
         let agent: any PhoneAgent
@@ -169,7 +177,7 @@ final class ProbeModel {
             agent = ScriptedPhoneAgent(actions: [action, .finish])
         } else { return }
         armRuntime(session: session, agent: agent, provider: key == nil ? "Local" : "OpenAI", demo: "Glide")
-        message = "Switch to your target app now. Return to Skydive to cancel."
+        message = String(localized: "Switch to your target app now. Return to Skydive to cancel.", bundle: .skydive, locale: .skydive)
         glideStatus = ""
     }
     private func setGlideStatus(_ text: String) { glideStatus = text }
@@ -190,13 +198,13 @@ final class ProbeModel {
                     let completed = result.status == .completed
                     self.continuedWork.updateAgentProgress(resolvedDecisions: result.observations.filter { $0.resolvedSeconds != nil }.count, completed: completed)
                     if completed && !self.continuedWork.agentWorkComplete {
-                        self.message = "Agent actions completed. Finishing the remaining capture evidence."
+                        self.message = String(localized: "Agent actions completed. Finishing the remaining capture evidence.", bundle: .skydive, locale: .skydive)
                         return
                     }
                     self.continuedWork.finish(success: completed)
                 }
                 await self.closeSession(generation: generation)
-                self.message = "Agent runner ended. Inspect the result and View report."
+                self.message = String(localized: "Agent runner ended. Inspect the result and View report.", bundle: .skydive, locale: .skydive)
             }
         }
         message = agentHint
@@ -204,27 +212,27 @@ final class ProbeModel {
 
     var canArmSequence: Bool { !extendedRun && canArmSelectedTap }
     var sequenceHint: String {
-        if selectedPoint == nil { return "Capture Calculator at 0, then select the center of 7 in its image." }
-        if sequenceGate.active { return "Armed. Open Calculator at 0 now and leave it untouched for 15 seconds." }
-        if sequenceGate.stage == .complete { return "Inspect both result images and confirm whether you observed 0, then 7, then 77." }
-        if sequenceGate.stage == .stopped { return "Sequence stopped: \(sequenceGate.stopReason ?? "unknown"). Reconnect to try again." }
-        if extendedRun { return "This quick test uses normal Connect. Stop, retry discovery, then Connect." }
-        if !hasSession || evidence.ended { return "Target saved. Reconnect with normal Connect, then arm two taps." }
-        if !inputReady { return "Waiting for input readiness." }
-        return "Arm two taps, then open Calculator at 0 for 15 seconds. Screenshots are captured between taps; their contents do not gate the next action."
+        if selectedPoint == nil { return String(localized: "Capture Calculator at 0, then select the center of 7 in its image.", bundle: .skydive, locale: .skydive) }
+        if sequenceGate.active { return String(localized: "Armed. Open Calculator at 0 now and leave it untouched for 15 seconds.", bundle: .skydive, locale: .skydive) }
+        if sequenceGate.stage == .complete { return String(localized: "Inspect both result images and confirm whether you observed 0, then 7, then 77.", bundle: .skydive, locale: .skydive) }
+        if sequenceGate.stage == .stopped { return String(localized: "Sequence stopped: \(sequenceGate.stopReason ?? "unknown"). Reconnect to try again.", bundle: .skydive, locale: .skydive) }
+        if extendedRun { return String(localized: "This quick test uses normal Connect. Stop, retry discovery, then Connect.", bundle: .skydive, locale: .skydive) }
+        if !hasSession || evidence.ended { return String(localized: "Target saved. Reconnect with normal Connect, then arm two taps.", bundle: .skydive, locale: .skydive) }
+        if !inputReady { return String(localized: "Waiting for input readiness.", bundle: .skydive, locale: .skydive) }
+        return String(localized: "Arm two taps, then open Calculator at 0 for 15 seconds. Screenshots are captured between taps; their contents do not gate the next action.", bundle: .skydive, locale: .skydive)
     }
 
     var selectedTapHint: String {
-        if sequenceGate.active || sequenceGate.attemptedActions > 0 { return "The two-step test owns input for this run. Inspect its results below." }
-        if selectedSignature == nil { return "Capture Calculator at 0, then use Select 7 in this image below." }
-        if selectedGate.attempted { return "This run already attempted its one tap. Inspect the after-image or start a new run." }
-        if selectedGate.armed { return extendedRun ? "Armed. Open Calculator at 0 now; leave it untouched for 90 seconds." : "Armed. Open Calculator at 0 for 15 seconds." }
-        if !hasSession || evidence.ended { return "Target saved. Start an Extended run for the 60-second test." }
+        if sequenceGate.active || sequenceGate.attemptedActions > 0 { return String(localized: "The two-step test owns input for this run. Inspect its results below.", bundle: .skydive, locale: .skydive) }
+        if selectedSignature == nil { return String(localized: "Capture Calculator at 0, then use Select 7 in this image below.", bundle: .skydive, locale: .skydive) }
+        if selectedGate.attempted { return String(localized: "This run already attempted its one tap. Inspect the after-image or start a new run.", bundle: .skydive, locale: .skydive) }
+        if selectedGate.armed { return extendedRun ? String(localized: "Armed. Open Calculator at 0 now; leave it untouched for 90 seconds.", bundle: .skydive, locale: .skydive) : String(localized: "Armed. Open Calculator at 0 for 15 seconds.", bundle: .skydive, locale: .skydive) }
+        if !hasSession || evidence.ended { return String(localized: "Target saved. Start an Extended run for the 60-second test.", bundle: .skydive, locale: .skydive) }
         if extendedRun && ProcessInfo.processInfo.systemUptime - runStartedAt > 25 {
-            return "Too late to arm within this run's two-minute limit. Stop, retry discovery, then start Extended run again."
+            return String(localized: "Too late to arm within this run's two-minute limit. Stop, retry discovery, then start Extended run again.", bundle: .skydive, locale: .skydive)
         }
-        if !inputReady { return "Waiting for the input channel to become ready." }
-        return extendedRun ? "Arm now, then open Calculator at 0 for 90 seconds. The tap waits at least 60 continuous background seconds." : "Target saved. Choose Extended run above for the delayed test, or arm here for a short test."
+        if !inputReady { return String(localized: "Waiting for the input channel to become ready.", bundle: .skydive, locale: .skydive) }
+        return extendedRun ? String(localized: "Arm now, then open Calculator at 0 for 90 seconds. The tap waits at least 60 continuous background seconds.", bundle: .skydive, locale: .skydive) : String(localized: "Target saved. Choose Extended run above for the delayed test, or arm here for a short test.", bundle: .skydive, locale: .skydive)
     }
     var canArmSelectedTap: Bool {
         agentRun == nil && hasSession && inputReady && !evidence.ended && !backgrounded && selectedSignature != nil && !selectedGate.attempted && !selectedGate.armed && sequenceGate.stage == .idle &&
@@ -234,7 +242,7 @@ final class ProbeModel {
     var routeMode: ConnectionRoute.Mode = .localVPN
     var vpnPeer = "10.7.0.1"
     private(set) var routeSnapshot = RouteDiagnostics.Snapshot(mode: .localVPN)
-    private(set) var routeMessage = "Enable LocalDevVPN, then keep Wi-Fi on for discovery."
+    private(set) var routeMessage = String(localized: "Enable LocalDevVPN, then keep Wi-Fi on for discovery.", bundle: .skydive, locale: .skydive)
     private(set) var applyingRoute = false
 
     struct TransportEvent: Encodable {
@@ -342,18 +350,18 @@ final class ProbeModel {
                 directLoopbackEndpoint: try RoutedNativeClient.directLoopbackEndpoint(for: route))
             devices = try await client!.pairedDevices()
             initialized = true
-            message = "Keep LocalDevVPN enabled. Your saved pairing will be verified through the selected route."
+            message = String(localized: "Keep LocalDevVPN enabled. Your saved pairing will be verified through the selected route.", bundle: .skydive, locale: .skydive)
             await refreshRouteDiagnostics()
             startDiscovery()
         } catch {
-            message = "Could not prepare the connection. Check the Device IP and bundled runtime."
+            message = String(localized: "Could not prepare the connection. Check the Device IP and bundled runtime.", bundle: .skydive, locale: .skydive)
         }
     }
 
     func applyRoute() async {
         guard !pairing, !connecting, !closing, !hasSession, !applyingRoute else { return }
         guard (try? ConnectionRoute(mode: routeMode, peer: vpnPeer)) != nil else {
-            routeMessage = "Enter the private IPv4 Device IP from LocalDevVPN, optionally ending in /32."
+            routeMessage = String(localized: "Enter the private IPv4 Device IP from LocalDevVPN, optionally ending in /32.", bundle: .skydive, locale: .skydive)
             return
         }
         applyingRoute = true
@@ -377,16 +385,16 @@ final class ProbeModel {
         guard self.routeDiagnostics === routeDiagnostics else { return }
         routeSnapshot = snapshot
         if snapshot.verificationSuccesses > 0 {
-            routeMessage = "Pair verification succeeded through this route. Connect to test the next stage."
+            routeMessage = String(localized: "Pair verification succeeded through this route. Connect to test the next stage.", bundle: .skydive, locale: .skydive)
         } else if let event = snapshot.events.last, event.outcome == "failed" {
-            routeMessage = "Verification failed: \(event.code ?? "unknown") at \(event.stage ?? "unknown")."
+            routeMessage = String(localized: "Verification failed: \(event.code ?? "unknown") at \(event.stage ?? "unknown").", bundle: .skydive, locale: .skydive)
         } else {
             switch snapshot.path {
-            case .direct: routeMessage = "Direct Wi-Fi route selected for comparison."
-            case .tunnel: routeMessage = "VPN route detected. Waiting for pair verification…"
-            case .localAddress: routeMessage = "That is an interface address. Use LocalDevVPN’s Device IP, not Tunnel IP."
-            case .otherInterface: routeMessage = "Traffic is not using the VPN. Enable LocalDevVPN and check Device IP."
-            case .unavailable: routeMessage = "Waiting for discovery. Keep Wi-Fi and LocalDevVPN enabled."
+            case .direct: routeMessage = String(localized: "Direct Wi-Fi route selected for comparison.", bundle: .skydive, locale: .skydive)
+            case .tunnel: routeMessage = String(localized: "VPN route detected. Waiting for pair verification…", bundle: .skydive, locale: .skydive)
+            case .localAddress: routeMessage = String(localized: "That is an interface address. Use LocalDevVPN’s Device IP, not Tunnel IP.", bundle: .skydive, locale: .skydive)
+            case .otherInterface: routeMessage = String(localized: "Traffic is not using the VPN. Enable LocalDevVPN and check Device IP.", bundle: .skydive, locale: .skydive)
+            case .unavailable: routeMessage = String(localized: "Waiting for discovery. Keep Wi-Fi and LocalDevVPN enabled.", bundle: .skydive, locale: .skydive)
             }
         }
     }
@@ -400,7 +408,7 @@ final class ProbeModel {
         advertising = false
         pairing = true
         evidence.stage(.pairing, generation: evidence.generation)
-        message = "Open this iPhone’s Settings → Privacy & Security → Developer Mode and select Skydive."
+        message = String(localized: "Open this iPhone’s Settings → Privacy & Security → Developer Mode and select Skydive.", bundle: .skydive, locale: .skydive)
         let generation = evidence.generation
         pairingTask = Task { [weak self] in
             guard let self else { return }
@@ -421,7 +429,7 @@ final class ProbeModel {
                     switch event {
                     case .advertising:
                         advertising = true
-                        message = "Pairing is discoverable. Open Developer Mode in Settings on this iPhone."
+                        message = String(localized: "Pairing is discoverable. Open Developer Mode in Settings on this iPhone.", bundle: .skydive, locale: .skydive)
                     case .waitingForCodeEntry(let code):
                         // First event displays the fresh code before leaving the app.
                         // The second is the same challenge when Settings connects.
@@ -430,7 +438,7 @@ final class ProbeModel {
                         if repeated && backgrounded { await showPairingNotification(code.displayValue) }
                     case .saving:
                         pairingCode = nil
-                        message = "Saving the pairing in this app’s Keychain…"
+                        message = String(localized: "Saving the pairing in this app’s Keychain…", bundle: .skydive, locale: .skydive)
                         clearPairingNotification()
                     case .paired(let device):
                         pairedNow = true
@@ -440,7 +448,7 @@ final class ProbeModel {
                         if !devices.contains(where: { $0.id == device.id }) {
                             devices.append(device)
                         }
-                        message = "Pairing saved. Return here and connect to this iPhone."
+                        message = String(localized: "Pairing saved. Return here and connect to this iPhone.", bundle: .skydive, locale: .skydive)
                     }
                 }
             } catch {
@@ -456,13 +464,13 @@ final class ProbeModel {
         discoveryActive = true
         discoveryStarts += 1
         discoveryEndReason = nil
-        discoveryMessage = "Searching for paired devices…"
+        discoveryMessage = String(localized: "Searching for paired devices…", bundle: .skydive, locale: .skydive)
         availability.start(source: { client.availability() }, onValue: { [weak self] snapshot in
             guard let self else { return }
             self.devices = snapshot
             self.discoverySnapshots += 1
             self.discoveryMessage = snapshot.contains(where: { $0.reachability == .reachable })
-                ? "A paired device is reachable." : "Searching for paired devices…"
+                ? String(localized: "A paired device is reachable.", bundle: .skydive, locale: .skydive) : String(localized: "Searching for paired devices…", bundle: .skydive, locale: .skydive)
         }, onEnd: { [weak self] reason in
             guard let self else { return }
             self.discoveryActive = false
@@ -473,8 +481,8 @@ final class ProbeModel {
                 return copy
             }
             self.discoveryMessage = reason == .cancelled
-                ? "Discovery cancelled. Tap Retry discovery to start it again."
-                : "Discovery ended. Tap View report for transport details, or Retry discovery."
+                ? String(localized: "Discovery cancelled. Tap Retry discovery to start it again.", bundle: .skydive, locale: .skydive)
+                : String(localized: "Discovery ended. Tap View report for transport details, or Retry discovery.", bundle: .skydive, locale: .skydive)
             Task { [weak self] in await self?.refreshDiagnostics() }
         })
     }
@@ -499,7 +507,7 @@ final class ProbeModel {
         guard canStart, let client else { return }
         guard discoveryActive,
               devices.contains(where: { $0.id == device.id && $0.reachability == .reachable }) else {
-            message = "Waiting for device discovery. The pairing is saved, but no reachable connection has been found yet."
+            message = String(localized: "Waiting for device discovery. The pairing is saved, but no reachable connection has been found yet.", bundle: .skydive, locale: .skydive)
             return
         }
         newRun()
@@ -509,7 +517,7 @@ final class ProbeModel {
         connecting = true
         let generation = evidence.generation
         evidence.stage(.locating, generation: generation)
-        message = "Connecting to the selected paired device…"
+        message = String(localized: "Connecting to the selected paired device…", bundle: .skydive, locale: .skydive)
         connectTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -582,7 +590,7 @@ final class ProbeModel {
                             (self.selectedTap.commandBackgroundSeconds ?? 0) >= 60)) {
                             self.continuedWork.finish(success: true)
                             await self.closeSession(generation: generation)
-                            self.message = "Extended job completed. Inspect any after-image and View report; completion still requires your confirmation of the Calculator result."
+                            self.message = String(localized: "Extended job completed. Inspect any after-image and View report; completion still requires your confirmation of the Calculator result.", bundle: .skydive, locale: .skydive)
                             return
                         }
                     }
@@ -604,46 +612,46 @@ final class ProbeModel {
         targetGeometryStatus = geometry.status
         targetVisibleAtLastAttempt = geometry.status == .valid
         guard !backgrounded else {
-            blockSelfTap("backgrounded", message: "Return to cell-use before testing. No tap was sent.")
+            blockSelfTap("backgrounded", message: String(localized: "Return to cell-use before testing. No tap was sent.", bundle: .skydive, locale: .skydive))
             return
         }
         guard let session else {
-            blockSelfTap("noSession", message: "Connect to this iPhone first. No tap was sent.")
+            blockSelfTap("noSession", message: String(localized: "Connect to this iPhone first. No tap was sent.", bundle: .skydive, locale: .skydive))
             return
         }
         guard inputReady else {
-            blockSelfTap("inputNotReady", message: "The input channel is not ready. No tap was sent.")
+            blockSelfTap("inputNotReady", message: String(localized: "The input channel is not ready. No tap was sent.", bundle: .skydive, locale: .skydive))
             return
         }
         guard let frame = latestFrame else {
-            blockSelfTap("noFrame", message: "No screen image has arrived yet. No tap was sent.")
+            blockSelfTap("noFrame", message: String(localized: "No screen image has arrived yet. No tap was sent.", bundle: .skydive, locale: .skydive))
             return
         }
         guard frame.metadata.orientation == .portrait else {
-            blockSelfTap("notPortrait", message: "The captured screen is not in portrait orientation. Hold the phone upright and retry.")
+            blockSelfTap("notPortrait", message: String(localized: "The captured screen is not in portrait orientation. Hold the phone upright and retry.", bundle: .skydive, locale: .skydive))
             return
         }
         guard let normalizedPoint = geometry.normalizedCenter else {
             switch geometry.status {
             case .unavailable, .invalidBounds:
-                blockSelfTap("targetGeometryUnavailable", message: "The target’s screen position could not be measured. No tap was sent.")
+                blockSelfTap("targetGeometryUnavailable", message: String(localized: "The target’s screen position could not be measured. No tap was sent.", bundle: .skydive, locale: .skydive))
             case .occluded:
-                blockSelfTap("targetOccluded", message: "Another view covers the target or it is hidden. No tap was sent.")
+                blockSelfTap("targetOccluded", message: String(localized: "Another view covers the target or it is hidden. No tap was sent.", bundle: .skydive, locale: .skydive))
             case .clipped:
-                blockSelfTap("targetOffscreen", message: "Scroll to the top so Test target is fully visible, then use Run self-tap beneath it.")
+                blockSelfTap("targetOffscreen", message: String(localized: "Scroll to the top so Test target is fully visible, then use Run self-tap beneath it.", bundle: .skydive, locale: .skydive))
             case .valid: break
             }
             return
         }
         guard ProbeChecks.isFresh(receivedAt: frame.metadata.receivedAt, now: Date()) else {
-            blockSelfTap("staleFrame", message: "The latest screen image is stale. No tap was sent. View report includes its age and the frame count.")
+            blockSelfTap("staleFrame", message: String(localized: "The latest screen image is stale. No tap was sent. View report includes its age and the frame count.", bundle: .skydive, locale: .skydive))
             return
         }
         testing = true
         let generation = evidence.generation
         let expectedChallenge = challenge
         evidence.stage(.verifyingSelfScreen, generation: generation)
-        message = "Checking the random marker in the captured screen. Keep your hands off the test target."
+        message = String(localized: "Checking the random marker in the captured screen. Keep your hands off the test target.", bundle: .skydive, locale: .skydive)
         probeTask = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -657,22 +665,22 @@ final class ProbeModel {
                 let matches = try await Self.recognizeChallenge(frame, expected: expectedChallenge)
                 guard !Task.isCancelled, evidence.generation == generation else { return }
                 guard matches else {
-                    blockSelfTap("markerNotFound", message: "The captured image does not contain this run’s marker. No tap was sent.")
+                    blockSelfTap("markerNotFound", message: String(localized: "The captured image does not contain this run’s marker. No tap was sent.", bundle: .skydive, locale: .skydive))
                     return
                 }
                 guard !backgrounded, inputReady else {
-                    blockSelfTap("readinessChanged", message: "The app or input channel became unavailable during verification. No tap was sent.")
+                    blockSelfTap("readinessChanged", message: String(localized: "The app or input channel became unavailable during verification. No tap was sent.", bundle: .skydive, locale: .skydive))
                     return
                 }
                 guard ProbeChecks.isFresh(receivedAt: frame.metadata.receivedAt, now: Date()) else {
-                    blockSelfTap("frameExpiredDuringOCR", message: "The screen image expired during marker verification. No tap was sent.")
+                    blockSelfTap("frameExpiredDuringOCR", message: String(localized: "The screen image expired during marker verification. No tap was sent.", bundle: .skydive, locale: .skydive))
                     return
                 }
                 let currentGeometry = target.measure()
                 targetGeometryStatus = currentGeometry.status
                 targetVisibleAtLastAttempt = currentGeometry.status == .valid
                 guard currentGeometry == geometry else {
-                    blockSelfTap("targetMovedDuringOCR", message: "The target moved or became unavailable during verification. No tap was sent.")
+                    blockSelfTap("targetMovedDuringOCR", message: String(localized: "The target moved or became unavailable during verification. No tap was sent.", bundle: .skydive, locale: .skydive))
                     return
                 }
                 evidence.verifySelfScreen(generation: generation)
@@ -686,7 +694,7 @@ final class ProbeModel {
                 guard !Task.isCancelled, evidence.generation == generation else { return }
                 try await Task.sleep(for: .seconds(2))
                 if !evidence.targetActivated {
-                    message = "Input was submitted, but the target did not activate. This is not a pass."
+                    message = String(localized: "Input was submitted, but the target did not activate. This is not a pass.", bundle: .skydive, locale: .skydive)
                 }
             } catch {
                 if !Task.isCancelled, evidence.generation == generation { fail(error) }
@@ -701,12 +709,12 @@ final class ProbeModel {
 
     func testTargetActivated() {
         guard pendingTargetActivation, let deadline = probeDeadline, Date() <= deadline else {
-            message = "Manual target press. Use Run self-tap to test the automation connection."
+            message = String(localized: "Manual target press. Use Run self-tap to test the automation connection.", bundle: .skydive, locale: .skydive)
             return
         }
         pendingTargetActivation = false
         evidence.receiveTargetActivation(generation: evidence.generation)
-        message = "Target activation observed after the submitted tap. Same-app probe passed; cross-app control is still untested."
+        message = String(localized: "Target activation observed after the submitted tap. Same-app probe passed; cross-app control is still untested.", bundle: .skydive, locale: .skydive)
     }
 
     func sceneChanged(isBackground: Bool, streamingAudio: Bool = false) {
@@ -754,7 +762,7 @@ final class ProbeModel {
         clearPairingNotification()
         evidence.finish(generation: generation, cancelled: true)
         await closeSession(generation: generation)
-        message = "Stopped. Saved evidence describes only the stages actually observed."
+        message = String(localized: "Stopped. Saved evidence describes only the stages actually observed.", bundle: .skydive, locale: .skydive)
     }
 
     var report: String {
@@ -865,7 +873,7 @@ final class ProbeModel {
         switch event {
         case .phaseChanged(let phase):
             evidence.stage(ProbeEvidence.Stage(rawValue: phase.rawValue) ?? .locating, generation: generation)
-            message = phase.title
+            message = Bundle.skydive.localizedString(forKey: phase.title, value: phase.title, table: nil)
         case .hidReadinessChanged(let readiness):
             inputReady = readiness == .ready
             if readiness == .unavailable {
@@ -882,7 +890,7 @@ final class ProbeModel {
             if extendedRun && continuedWork.running { continuedWork.finish(success: false) }
             if let error { fail(error) }
             else if !evidence.backgroundLeaseExpired {
-                message = "Screenshot experiment ended. Check the background sample and View report."
+                message = String(localized: "Screenshot experiment ended. Check the background sample and View report.", bundle: .skydive, locale: .skydive)
             }
             evidence.finish(generation: generation, cancelled: false)
             inputReady = false
@@ -896,12 +904,15 @@ final class ProbeModel {
         evidence.stage(.failed, generation: evidence.generation)
         if let error = lastFailure {
             if case .decoderFailed = error {
-                message = "The screen stream stopped. Open View report for the media failure details, then reconnect to retry."
+                message = String(localized: "The screen stream stopped. Open View report for the media failure details, then reconnect to retry.", bundle: .skydive, locale: .skydive)
             } else {
-                message = "\(error.userFacing.title). \(error.userFacing.message)"
+                let copy = error.userFacing
+                let title = Bundle.skydive.localizedString(forKey: copy.title, value: copy.title, table: nil)
+                let detail = Bundle.skydive.localizedString(forKey: copy.message, value: copy.message, table: nil)
+                message = String(localized: "\(title). \(detail)", bundle: .skydive, locale: .skydive)
             }
         } else {
-            message = "The probe failed at this stage. No completion is assumed."
+            message = String(localized: "The probe failed at this stage. No completion is assumed.", bundle: .skydive, locale: .skydive)
         }
     }
 
@@ -941,7 +952,7 @@ final class ProbeModel {
                 self.framesTask?.cancel()
                 self.endBackgroundLease()
                 await self.closeSession(generation: generation)
-                self.message = "iOS ended the background allowance. Persistent execution has not been established."
+                self.message = String(localized: "iOS ended the background allowance. Persistent execution has not been established.", bundle: .skydive, locale: .skydive)
             }
         }
         recordLifecycle(.backgroundLeaseStarted)
@@ -966,7 +977,7 @@ final class ProbeModel {
     private func showPairingNotification(_ code: String) async {
         guard notificationsAvailable else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Skydive pairing code"
+        content.title = String(localized: "Skydive pairing code", bundle: .skydive, locale: .skydive)
         content.body = code
         let request = UNNotificationRequest(identifier: "phone-probe-pairing", content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
@@ -997,7 +1008,7 @@ final class ProbeModel {
               x.isFinite, y.isFinite, (0.03...0.75).contains(x), (0.42...0.90).contains(y),
               let signature = ScreenMatch.signature(frame.image),
               ScreenMatch.compare(signature, signature).matches else {
-            message = "Select the center of 7 in a clear portrait Calculator image."
+            message = String(localized: "Select the center of 7 in a clear portrait Calculator image.", bundle: .skydive, locale: .skydive)
             return
         }
         disarmSelectedTap(status: "targetSelected")
@@ -1005,19 +1016,19 @@ final class ProbeModel {
         selectedPoint = CGPoint(x: x, y: y)
         selectedSignature = signature
         selectedTap.targetSelected = true
-        message = "Target saved. Arm two taps, then open Calculator at 0 for 15 seconds."
+        message = String(localized: "Target saved. Arm two taps, then open Calculator at 0 for 15 seconds.", bundle: .skydive, locale: .skydive)
     }
 
     func armSelectedTap() {
         guard canArmSelectedTap else { message = selectedTapHint; return }
         let timing: SelectedTapGate.Timing = extendedRun ? .after60Seconds : .immediate
-        if extendedRun && !continuedWork.requireSelectedInput() { message = "Extended work is no longer running. Start a new run."; return }
+        if extendedRun && !continuedWork.requireSelectedInput() { message = String(localized: "Extended work is no longer running. Start a new run.", bundle: .skydive, locale: .skydive); return }
         guard selectedGate.arm(generation: evidence.generation, timing: timing) else { return }
         selectedTap.minimumBackgroundSeconds = timing.earliest
         selectedTap.armed = true
         selectedTap.matchingFrames = 0
         selectedTap.status = "armedReturnToCalculator"
-        message = extendedRun ? "Armed for one tap after 60 background seconds. Open Calculator at 0 now and leave it untouched for 90 seconds." : "Armed for one tap. Open the same Calculator screen at 0 and leave it untouched for 15 seconds."
+        message = extendedRun ? String(localized: "Armed for one tap after 60 background seconds. Open Calculator at 0 now and leave it untouched for 90 seconds.", bundle: .skydive, locale: .skydive) : String(localized: "Armed for one tap. Open the same Calculator screen at 0 and leave it untouched for 15 seconds.", bundle: .skydive, locale: .skydive)
     }
 
     func confirmSelectedResult() {
@@ -1089,7 +1100,7 @@ final class ProbeModel {
         guard canArmSequence else { message = sequenceHint; return }
         guard sequenceGate.arm(generation: evidence.generation) else { return }
         syncSequence()
-        message = "Armed for two taps at the selected 7 key. Open Calculator at 0 now and leave it untouched for 15 seconds."
+        message = String(localized: "Armed for two taps at the selected 7 key. Open Calculator at 0 now and leave it untouched for 15 seconds.", bundle: .skydive, locale: .skydive)
     }
 
     func confirmSequenceResult() {
@@ -1138,7 +1149,7 @@ final class ProbeModel {
             sequence.finalImageReceived = true
             sequence.actions[1].afterImageBackgroundSeconds = delay
             await closeSession(generation: generation)
-            message = "Two taps accepted and both after-images captured. Inspect them and confirm whether Calculator reached 77."
+            message = String(localized: "Two taps accepted and both after-images captured. Inspect them and confirm whether Calculator reached 77.", bundle: .skydive, locale: .skydive)
         case .tap(let step):
             guard let session else { stopSequence("sessionUnavailable"); return }
             if step == 2 {

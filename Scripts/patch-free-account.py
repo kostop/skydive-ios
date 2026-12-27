@@ -95,7 +95,7 @@ def patch_setup(text: str) -> str:
         text,
         '            do { try await model.localConnection.connect(displayName:"Skydive") }\n'
         "            catch {\n"
-        '                if !Task.isCancelled { fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.") }\n'
+        '                if !Task.isCancelled { fail(String(localized: "Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.", bundle: .skydive, locale: .skydive)) }\n'
         "                return\n"
         "            }\n",
         "            // Free-account build: the tunnel comes from LocalDevVPN,\n"
@@ -110,8 +110,8 @@ def patch_setup(text: str) -> str:
     )
     text = must_replace(
         text,
-        'item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")',
-        'item("shield","LocalDevVPN","Open LocalDevVPN and tap Connect before you continue. Keep it connected while Skydive controls this iPhone.")',
+        'item("shield",String(localized: "VPN configuration", bundle: .skydive, locale: .skydive),String(localized: "Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.", bundle: .skydive, locale: .skydive))',
+        'item("shield",String(localized: "LocalDevVPN", bundle: .skydive, locale: .skydive),String(localized: "Open LocalDevVPN and tap Connect before you continue. Keep it connected while Skydive controls this iPhone.", bundle: .skydive, locale: .skydive))',
         "setup VPN instructions",
     )
     return text

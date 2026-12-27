@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import SwiftUI
 import CellUse
 
@@ -24,7 +25,7 @@ struct GlidePanel: View {
             } else {
                 HStack {
                     ForEach(["Scroll down", "Tap General", "Type Hello"], id: \.self) { sample in
-                        Button(sample) { command = sample }.buttonStyle(.bordered).controlSize(.small)
+                        Button(Bundle.skydive.localizedString(forKey: sample, value: sample, table: nil)) { command = sample }.buttonStyle(.bordered).controlSize(.small)
                     }
                 }
                 Text("Dictate Scroll up or down, Tap followed by a unique visible label, or Type followed by text. Type inserts arbitrary Chinese/English Unicode directly via the Skydive Keyboard extension (auto-switched via Ctrl+Space, immune to Shuangpin/third-party IMEs). Skydive keeps screen images on this phone in Local mode.")
@@ -32,8 +33,8 @@ struct GlidePanel: View {
             Text("Prepare the target app first. After starting, switch to it within 4 seconds. Return here to stop.")
                 .font(.callout.bold())
             if let run = model.agentRun {
-                Text("\(run.report.runner.status.rawValue.capitalized) · \(run.report.runner.acceptedInputCount) inputs accepted").bold()
-                if let reason = run.report.runner.stopReason { Text(reason) }
+                Text("\(PanelLocalization.display(run.report.runner.status.rawValue, capitalized: true)) · \(run.report.runner.acceptedInputCount) inputs accepted").bold()
+                if let reason = run.report.runner.stopReason { Text(PanelLocalization.display(reason)) }
                 Text(model.glideStatus)
                 Text("Close this sheet and reconnect to run another task.")
             } else {

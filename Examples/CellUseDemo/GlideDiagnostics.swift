@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import Foundation
 
 // Keep timings, app build, fixed categories and sanitized connection failures. No command payloads or message text.
@@ -28,18 +29,18 @@ struct GlideReport: Codable, Sendable {
         case foregroundUniversal, backgroundUniversal
         var label: String {
             switch self {
-            case .alarmShortcut: "Alarm shortcut"
-            case .paired: "Paired launch accepted"
-            case .serviceUnavailable: "App service unavailable"
-            case .launchRejected: "App service declined or couldn’t confirm the launch"
-            case .launchTimeout: "App service timed out"
-            case .launchExpired: "Launch request expired"
-            case .foreground: "Foreground · registered link"
-            case .background: "Background · registered link"
-            case .foregroundUnknown: "Foreground · unrecognized link"
-            case .backgroundUnknown: "Background · unrecognized link"
-            case .foregroundUniversal: "Foreground · universal link fallback"
-            case .backgroundUniversal: "Background · universal link fallback"
+            case .alarmShortcut: String(localized: "Alarm shortcut", bundle: .skydive, locale: .skydive)
+            case .paired: String(localized: "Paired launch accepted", bundle: .skydive, locale: .skydive)
+            case .serviceUnavailable: String(localized: "App service unavailable", bundle: .skydive, locale: .skydive)
+            case .launchRejected: String(localized: "App service declined or couldn’t confirm the launch", bundle: .skydive, locale: .skydive)
+            case .launchTimeout: String(localized: "App service timed out", bundle: .skydive, locale: .skydive)
+            case .launchExpired: String(localized: "Launch request expired", bundle: .skydive, locale: .skydive)
+            case .foreground: String(localized: "Foreground · registered link", bundle: .skydive, locale: .skydive)
+            case .background: String(localized: "Background · registered link", bundle: .skydive, locale: .skydive)
+            case .foregroundUnknown: String(localized: "Foreground · unrecognized link", bundle: .skydive, locale: .skydive)
+            case .backgroundUnknown: String(localized: "Background · unrecognized link", bundle: .skydive, locale: .skydive)
+            case .foregroundUniversal: String(localized: "Foreground · universal link fallback", bundle: .skydive, locale: .skydive)
+            case .backgroundUniversal: String(localized: "Background · universal link fallback", bundle: .skydive, locale: .skydive)
             }
         }
     }

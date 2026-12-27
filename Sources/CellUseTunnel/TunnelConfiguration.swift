@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import Foundation
 
 /// The two /32 addresses used by the on-device developer-service route.
@@ -59,13 +60,13 @@ public enum TunnelError: Error, Equatable, Sendable, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidAddresses: "Use two distinct private IPv4 addresses without subnet suffixes."
-        case .invalidConfiguration: "The cell-use tunnel configuration is missing or incompatible."
-        case .operationInProgress: "A tunnel operation is already in progress."
-        case .configurationInUse: "Stop the tunnel before changing its addresses."
-        case .connectionTimedOut: "The cell-use tunnel did not connect in time."
-        case .connectionStopped: "The cell-use tunnel stopped before it connected."
-        case .packetWriteFailed: "The system could not receive a tunnel packet."
+        case .invalidAddresses: NSLocalizedString("Use two distinct private IPv4 addresses without subnet suffixes.", bundle: .skydive, comment: "Tunnel error shown to the user.")
+        case .invalidConfiguration: NSLocalizedString("The cell-use tunnel configuration is missing or incompatible.", bundle: .skydive, comment: "Tunnel error shown to the user.")
+        case .operationInProgress: NSLocalizedString("A tunnel operation is already in progress.", bundle: .skydive, comment: "Tunnel error shown to the user.")
+        case .configurationInUse: NSLocalizedString("Stop the tunnel before changing its addresses.", bundle: .skydive, comment: "Tunnel error shown to the user.")
+        case .connectionTimedOut: NSLocalizedString("The cell-use tunnel did not connect in time.", bundle: .skydive, comment: "Tunnel error shown to the user.")
+        case .connectionStopped: NSLocalizedString("The cell-use tunnel stopped before it connected.", bundle: .skydive, comment: "Tunnel error shown to the user.")
+        case .packetWriteFailed: NSLocalizedString("The system could not receive a tunnel packet.", bundle: .skydive, comment: "Tunnel error shown to the user.")
         }
     }
 }

@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import Foundation
 import Network
 import CryptoKit
@@ -34,7 +35,7 @@ import CryptoKit
     func wait(onReady:@escaping @MainActor () -> Void) async throws -> String {
         let timeout = Task {
             try await Task.sleep(for:.seconds(300))
-            events.continuation.finish(throwing:GlideError("Sign-in timed out. Try again."))
+            events.continuation.finish(throwing:GlideError(String(localized: "Sign-in timed out. Try again.", bundle: .skydive, locale: .skydive)))
         }
         defer {
             finished = true
@@ -50,7 +51,7 @@ import CryptoKit
                 switch status {
                 case .ready: onReady()
                 case .failed, .waiting:
-                    self.events.continuation.finish(throwing:GlideError("Browser sign-in unavailable. Try the code option."))
+                    self.events.continuation.finish(throwing:GlideError(String(localized: "Browser sign-in unavailable. Try the code option.", bundle: .skydive, locale: .skydive)))
                 default: break
                 }
             }
@@ -87,10 +88,10 @@ import CryptoKit
                     self.close(connection); return
                 }
                 let code = fields.first(where:{ $0.name == "code" })?.value
-                let response = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to Skydive to finish."
+                let response = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n" + String(localized: "Return to Skydive to finish.", bundle: .skydive, locale: .skydive)
                 connection.send(content:Data(response.utf8),completion:.contentProcessed { _ in connection.cancel() })
                 if let code, !code.isEmpty { self.events.continuation.yield(code) }
-                else { self.events.continuation.finish(throwing:GlideError("Sign-in wasn’t approved.")) }
+                else { self.events.continuation.finish(throwing:GlideError(String(localized: "Sign-in wasn’t approved.", bundle: .skydive, locale: .skydive))) }
             }
         }
     }

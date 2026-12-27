@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import SwiftUI
 import UIKit
 
@@ -7,15 +8,15 @@ struct SequencePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Two-step result: 0 to 7 to 77").font(.headline)
-            Text("Sequence: \(model.sequence.status)").font(.callout)
+            Text("Sequence: \(PanelLocalization.display(model.sequence.status))").font(.callout)
             if let reason = model.sequence.stopReason {
-                Text("Stopped: \(reason)").foregroundStyle(.orange)
+                Text("Stopped: \(PanelLocalization.display(reason))").foregroundStyle(.orange)
             }
             Text("Two fixed taps with acknowledged delivery and a fresh screen between them. You verify the numbers; no OCR or reference matching is used.").font(.caption)
             ForEach(model.sequence.actions, id: \.step) { action in
                 HStack {
                     Image(systemName: action.commandAccepted ? "checkmark.circle.fill" : "circle")
-                    Text("Tap \(action.step): \(action.commandAccepted ? "accepted" : action.commandAttempted ? "attempted" : "not attempted")")
+                    Text("Tap \(action.step): \(action.commandAccepted ? String(localized:"accepted", bundle: .skydive, locale: .skydive) : action.commandAttempted ? String(localized:"attempted", bundle: .skydive, locale: .skydive) : String(localized:"not attempted", bundle: .skydive, locale: .skydive))")
                     if let seconds = action.commandBackgroundSeconds {
                         Text("\(seconds, specifier: "%.2f") s").monospacedDigit()
                     }
@@ -33,8 +34,8 @@ struct SequencePanel: View {
                 Button("I observed 0, then 7, then 77", action: model.confirmSequenceResult)
                     .buttonStyle(.borderedProminent)
                 Text(model.sequence.userConfirmedZeroSevenSeventySeven
-                     ? "Your confirmation is recorded. Send View report."
-                     : "Confirm only if that sequence happened. A changed image alone does not prove 77.")
+                     ? String(localized:"Your confirmation is recorded. Send View report.", bundle: .skydive, locale: .skydive)
+                     : String(localized:"Confirm only if that sequence happened. A changed image alone does not prove 77.", bundle: .skydive, locale: .skydive))
                     .font(.caption)
             }
         }

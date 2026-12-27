@@ -1,7 +1,10 @@
 #!/bin/bash
 set -eu
+cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+source Scripts/test-localization-module.sh
+compile_localization_module "$tmp"
 cat > "$tmp/check.swift" <<'SWIFT'
 import Foundation
 @MainActor final class GlideAccount { func usage() async -> AccountUsage? { nil } }
@@ -117,5 +120,5 @@ import Foundation
     }
 }
 SWIFT
-swiftc -swift-version 6 Examples/CellUseDemo/{GlideDiagnostics,AccountUsage}.swift "$tmp/check.swift" -o "$tmp/check"
+swiftc -swift-version 6 "${localization_flags[@]}" Examples/CellUseDemo/{GlideDiagnostics,AccountUsage}.swift "$tmp/check.swift" -o "$tmp/check"
 "$tmp/check" "$tmp/report" "$@"

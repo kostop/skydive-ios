@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import Foundation
 
 struct AccountUsage: Decodable {
@@ -12,11 +13,11 @@ struct AccountUsage: Decodable {
 
         var label: String {
             let seconds = limit_window_seconds
-            if seconds == 604800 { return "Weekly" }
-            if seconds % 3600 == 0 { return "\(seconds/3600) hour" }
-            return "\(seconds/60) min"
+            if seconds == 604800 { return String(localized: "Weekly", bundle: .skydive, locale: .skydive) }
+            if seconds % 3600 == 0 { return String(localized: "\(seconds/3600) hour", bundle: .skydive, locale: .skydive) }
+            return String(localized: "\(seconds/60) min", bundle: .skydive, locale: .skydive)
         }
-        var remaining: String { (1-used_percent/100).formatted(.percent.precision(.fractionLength(0...2))) }
+        var remaining: String { (1-used_percent/100).formatted(.percent.precision(.fractionLength(0...2)).locale(.skydive)) }
     }
     let rate_limit: Limits
     var windows: [Window] {

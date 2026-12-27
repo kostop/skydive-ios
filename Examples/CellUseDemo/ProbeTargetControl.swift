@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import PhoneProbeCore
 import SwiftUI
 import UIKit
@@ -63,7 +64,7 @@ struct ProbeTargetButton: UIViewRepresentable {
 
     private func configure(_ button: UIButton) {
         var configuration = UIButton.Configuration.filled()
-        configuration.title = activated ? "Activation observed" : "Test target"
+        configuration.title = activated ? String(localized: "Activation observed", bundle: .skydive, locale: .skydive) : String(localized: "Test target", bundle: .skydive, locale: .skydive)
         configuration.image = UIImage(systemName: "scope")
         configuration.imagePadding = 8
         configuration.buttonSize = .large

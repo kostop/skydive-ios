@@ -1,4 +1,5 @@
 @preconcurrency import ActivityKit
+import SkydiveLocalization
 import Foundation
 
 @MainActor final class SessionActivity {
@@ -19,18 +20,18 @@ import Foundation
     }
 
     static func alertTitle(for kind: SessionNote.Kind, hidden: Bool) -> String {
-        if hidden { return "Skydive replied" }
+        if hidden { return String(localized: "Skydive replied", bundle: SkydiveLanguage.bundle, locale: SkydiveLanguage.current.locale) }
         switch kind {
         case .reply: return "Skydive"
-        case .done: return "Skydive · Done"
-        case .help: return "Skydive needs help"
+        case .done: return String(localized: "Skydive · Done", bundle: SkydiveLanguage.bundle, locale: SkydiveLanguage.current.locale)
+        case .help: return String(localized: "Skydive needs help", bundle: SkydiveLanguage.bundle, locale: SkydiveLanguage.current.locale)
         case .progress: return "Skydive"
         }
     }
 
     private static func alertConfiguration(for note: SessionNote, hidden: Bool) -> AlertConfiguration {
         let title = alertTitle(for: note.kind, hidden: hidden)
-        let body = hidden ? "Open Skydive to read the reply." : note.text
+        let body = hidden ? String(localized: "Open Skydive to read the reply.", bundle: SkydiveLanguage.bundle, locale: SkydiveLanguage.current.locale) : note.text
         return AlertConfiguration(title: "\(title)", body: "\(body)", sound: .default)
     }
 
@@ -88,7 +89,7 @@ import Foundation
             relevanceScore: Self.relevanceScore(for: state)
         )
         guard let created = try? Activity.request(
-            attributes: SkydiveAttributes(),
+            attributes: SkydiveAttributes(languageID: SkydiveLanguage.current.rawValue),
             content: content,
             pushType: nil
         ) else { return false }

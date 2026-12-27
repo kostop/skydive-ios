@@ -1,4 +1,5 @@
 import CryptoKit
+import SkydiveLocalization
 import Foundation
 import Security
 
@@ -27,12 +28,12 @@ struct GlideError: LocalizedError {
         case .dnsLookupFailed: name = "dnsLookupFailed"
         default:
             return GlideError(
-                "Network error (URLError \(error.code.rawValue)). Check your connection and retry.",
+                String(localized: "Network error (URLError \(error.code.rawValue)). Check your connection and retry.", bundle: .skydive, locale: .skydive),
                 diagnosticDetail:"url_error_\(error.code.rawValue)"
             )
         }
         return GlideError(
-            "Network error (\(name)). Check your Wi-Fi HTTP proxy or a conflict with LocalDevVPN.",
+            String(localized: "Network error (\(name)). Check your Wi-Fi HTTP proxy or a conflict with LocalDevVPN.", bundle: .skydive, locale: .skydive),
             diagnosticDetail:"url_\(name)"
         )
     }
@@ -110,12 +111,12 @@ struct SessionVault {
         if status == errSecItemNotFound {
             status = SecItemAdd(query.merging(attributes){ _,v in v } as CFDictionary,nil)
         }
-        guard status == errSecSuccess else { throw GlideError("Unlock your phone to save your sign-in.") }
+        guard status == errSecSuccess else { throw GlideError(String(localized: "Unlock your phone to save your sign-in.", bundle: .skydive, locale: .skydive)) }
     }
     func clear() throws {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw GlideError("Couldn’t remove the saved sign-in. Unlock your iPhone and try again.")
+            throw GlideError(String(localized: "Couldn’t remove the saved sign-in. Unlock your iPhone and try again.", bundle: .skydive, locale: .skydive))
         }
     }
 }
@@ -123,7 +124,9 @@ struct SessionVault {
 @MainActor @Observable final class GlideAccount {
     static var onSignOut: (@MainActor () throws -> Void)?
     static let userAgent = "Glide/0.30.0 (iOS) SkydiveEvents/1"
-    private static let expiredSignIn = "Your sign-in expired. Sign out and reconnect ChatGPT."
+    private static var expiredSignIn: String {
+        String(localized: "Your sign-in expired. Sign out and reconnect ChatGPT.", bundle: .skydive, locale: .skydive)
+    }
     private let issuer = "https://auth.openai.com"
     private let client = "app_EMoamEEZ73f0CkXaXp7hrann"
     private let http = URLSession(configuration: .ephemeral)
@@ -193,17 +196,17 @@ struct SessionVault {
         let (data,response) = try await http.data(for:request)
         try Task.checkCancellation()
         guard let status = (response as? HTTPURLResponse)?.statusCode else {
-            throw GlideError("OpenAI did not return an HTTP response during sign-in.")
+            throw GlideError(String(localized: "OpenAI did not return an HTTP response during sign-in.", bundle: .skydive, locale: .skydive))
         }
         if path.hasSuffix("deviceauth/token"), [403,404].contains(status) { return nil }
         guard status == 200 else {
             let message = values["grant_type"] == "refresh_token"
-                ? (status == 401 ? Self.expiredSignIn : "Couldn’t renew your sign-in (HTTP \(status)). Try again.")
-                : "Sign-in failed (HTTP \(status)). Check device code access in ChatGPT settings."
+                ? (status == 401 ? Self.expiredSignIn : String(localized: "Couldn’t renew your sign-in (HTTP \(status)). Try again.", bundle: .skydive, locale: .skydive))
+                : String(localized: "Sign-in failed (HTTP \(status)). Check device code access in ChatGPT settings.", bundle: .skydive, locale: .skydive)
             throw GlideError(message,httpStatus:status)
         }
         guard let json = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any] else {
-            throw GlideError("OpenAI returned an unexpected sign-in response.",httpStatus:status)
+            throw GlideError(String(localized: "OpenAI returned an unexpected sign-in response.", bundle: .skydive, locale: .skydive),httpStatus:status)
         }
         return json
     }
@@ -228,7 +231,7 @@ struct SessionVault {
         defer { busy = false; code = "" }
         guard let start = try await post("/api/accounts/deviceauth/usercode", ["client_id":client]),
               let id = start["device_auth_id"] as? String, let userCode = start["user_code"] as? String else {
-            throw GlideError("OpenAI did not return a device code.")
+            throw GlideError(String(localized: "OpenAI did not return a device code.", bundle: .skydive, locale: .skydive))
         }
         code = userCode
         let interval = max(2, min(60, Int(String(describing:start["interval"] ?? 5)) ?? 5))
@@ -237,19 +240,19 @@ struct SessionVault {
             try await Task.sleep(for:.seconds(interval))
             guard let grant = try await post("/api/accounts/deviceauth/token", ["device_auth_id":id,"user_code":userCode]) else { continue }
             guard let auth = grant["authorization_code"] as? String, let verifier = grant["code_verifier"] as? String else {
-                throw GlideError("OpenAI did not complete sign-in.")
+                throw GlideError(String(localized: "OpenAI did not complete sign-in.", bundle: .skydive, locale: .skydive))
             }
             try await exchange(auth,verifier:verifier,redirect:issuer+"/deviceauth/callback")
             return
         }
-        throw GlideError("Sign-in expired. Request a new code.")
+        throw GlideError(String(localized: "Sign-in expired. Request a new code.", bundle: .skydive, locale: .skydive))
     }
 
     private func exchange(_ auth:String, verifier:String, redirect:String) async throws {
         guard let result = try await post("/oauth/token", ["grant_type":"authorization_code","code":auth,
                     "redirect_uri":redirect,"client_id":client,"code_verifier":verifier],form:true),
                   let access = result["access_token"] as? String, !access.isEmpty else {
-                throw GlideError("OpenAI did not complete sign-in.")
+                throw GlideError(String(localized: "OpenAI did not complete sign-in.", bundle: .skydive, locale: .skydive))
             }
             var accountID: String?
             if let token = result["id_token"] as? String {
@@ -320,7 +323,7 @@ struct SessionVault {
         }
         guard session?.access == old.access else { return }
         guard let result = response, let access = result["access_token"] as? String, !access.isEmpty else {
-            throw GlideError("Couldn’t renew your sign-in. Try again.")
+            throw GlideError(String(localized: "Couldn’t renew your sign-in. Try again.", bundle: .skydive, locale: .skydive))
         }
         try save(result,access:access,accountID:old.accountID,previous:old)
     }
@@ -356,28 +359,28 @@ struct SessionVault {
             }
             try Task.checkCancellation()
             guard let status = (response as? HTTPURLResponse)?.statusCode else {
-                lastUsageError = "No HTTP response (check Wi-Fi proxy / LocalDevVPN)."
+                lastUsageError = String(localized: "No HTTP response (check Wi-Fi proxy / LocalDevVPN).", bundle: .skydive, locale: .skydive)
                 return nil
             }
             switch status {
-            case 401: lastUsageError = "HTTP 401 (sign-in expired)"
-            case 402: lastUsageError = "HTTP 402 (plan or quota required)"
-            case 403: lastUsageError = "HTTP 403 (check proxy region or account access)"
-            case 429: lastUsageError = "HTTP 429 (rate limit reached)"
+            case 401: lastUsageError = String(localized: "HTTP 401 (sign-in expired)", bundle: .skydive, locale: .skydive)
+            case 402: lastUsageError = String(localized: "HTTP 402 (plan or quota required)", bundle: .skydive, locale: .skydive)
+            case 403: lastUsageError = String(localized: "HTTP 403 (check proxy region or account access)", bundle: .skydive, locale: .skydive)
+            case 429: lastUsageError = String(localized: "HTTP 429 (rate limit reached)", bundle: .skydive, locale: .skydive)
             case 200:
                 guard session?.access == current.access else { return nil }
                 guard let snapshot = try? JSONDecoder().decode(AccountUsage.self,from:data),
                       !snapshot.windows.isEmpty else {
-                    lastUsageError = "No account limits were returned."
+                    lastUsageError = String(localized: "No account limits were returned.", bundle: .skydive, locale: .skydive)
                     return nil
                 }
                 lastUsageError = ""
                 return snapshot
-            default: lastUsageError = "HTTP \(status) (couldn’t load account limits)"
+            default: lastUsageError = String(localized: "HTTP \(status) (couldn’t load account limits)", bundle: .skydive, locale: .skydive)
             }
         } catch {
             guard !Task.isCancelled else { return nil }
-            lastUsageError = (error as? URLError).map(GlideError.network)?.message ?? "Couldn’t load account limits. Try again."
+            lastUsageError = (error as? URLError).map(GlideError.network)?.message ?? String(localized: "Couldn’t load account limits. Try again.", bundle: .skydive, locale: .skydive)
         }
         return nil
     }
@@ -403,7 +406,7 @@ struct SessionVault {
             } else if let error = error as? URLError {
                 failure = .network(error)
             } else {
-                failure = GlideError("Couldn’t prepare the Skydive session. Try again.")
+                failure = GlideError(String(localized: "Couldn’t prepare the Skydive session. Try again.", bundle: .skydive, locale: .skydive))
             }
             lastConnectionError = failure.message
             lastHTTPStatus = failure.httpStatus
@@ -416,7 +419,7 @@ struct SessionVault {
             try await renew(current)
         }
         try Task.checkCancellation()
-        guard let current = session else { throw GlideError("Sign in first.") }
+        guard let current = session else { throw GlideError(String(localized: "Sign in first.", bundle: .skydive, locale: .skydive)) }
         var request = URLRequest(url:URL(string:"https://chatgpt.com/realtime/sd")!, timeoutInterval:24)
         request.httpMethod = "POST"
         setAuthorization(&request,session:current)
@@ -494,7 +497,7 @@ struct SessionVault {
             }
         }
         guard let httpResponse = response as? HTTPURLResponse else {
-            throw GlideError("Skydive did not receive an HTTP response. Check your Wi-Fi HTTP proxy or LocalDevVPN.",
+            throw GlideError(String(localized: "Skydive did not receive an HTTP response. Check your Wi-Fi HTTP proxy or LocalDevVPN.", bundle: .skydive, locale: .skydive),
                 diagnosticDetail:"no_http_response")
         }
         let status = httpResponse.statusCode
@@ -504,19 +507,19 @@ struct SessionVault {
             let diagnostic = code.map { "http_\(status)_\($0)" } ?? "http_\(status)"
             let message: String
             switch status {
-            case 401: message = "HTTP 401\(codeSuffix). " + Self.expiredSignIn
+            case 401: message = String(localized: "HTTP 401\(codeSuffix). ", bundle: .skydive, locale: .skydive) + Self.expiredSignIn
             case 402:
-                message = "Skydive requires an eligible active ChatGPT plan or quota (HTTP 402\(codeSuffix)). Check your ChatGPT subscription/billing or switch accounts."
+                message = String(localized: "Skydive requires an eligible active ChatGPT plan or quota (HTTP 402\(codeSuffix)). Check your ChatGPT subscription/billing or switch accounts.", bundle: .skydive, locale: .skydive)
             case 403:
-                message = "Skydive access denied (HTTP 403\(codeSuffix)). Check ChatGPT plan eligibility (Free accounts may not have Skydive access), your proxy exit region, or a Cloudflare block."
-            case 429: message = "Skydive usage or rate limit reached (HTTP 429\(codeSuffix)). Try again later."
-            default: message = "Skydive declined the session (HTTP \(status)\(codeSuffix))."
+                message = String(localized: "Skydive access denied (HTTP 403\(codeSuffix)). Check ChatGPT plan eligibility (Free accounts may not have Skydive access), your proxy exit region, or a Cloudflare block.", bundle: .skydive, locale: .skydive)
+            case 429: message = String(localized: "Skydive usage or rate limit reached (HTTP 429\(codeSuffix)). Try again later.", bundle: .skydive, locale: .skydive)
+            default: message = String(localized: "Skydive declined the session (HTTP \(status)\(codeSuffix)).", bundle: .skydive, locale: .skydive)
             }
             throw GlideError(message,httpStatus:status,diagnosticDetail:diagnostic)
         }
         guard let json = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
               let transport = json["transport"] as? [String:Any], let answer = transport["sdp"] as? String else {
-            throw GlideError("Skydive returned an unexpected session response (HTTP \(status)). The protocol may have changed.",
+            throw GlideError(String(localized: "Skydive returned an unexpected session response (HTTP \(status)). The protocol may have changed.", bundle: .skydive, locale: .skydive),
                 httpStatus:status,diagnosticDetail:"missing_webrtc_answer")
         }
         return answer

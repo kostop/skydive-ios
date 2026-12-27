@@ -1,0 +1,23 @@
+/* Skydive interface strings. Keep format arguments compatible across languages. */
+"A fresh screenshot is not available. Reconnect with the phone awake." = "A fresh screenshot is not available. Reconnect with the phone awake.";
+"A tunnel operation is already in progress." = "A tunnel operation is already in progress.";
+"Allow local-network access for this app in Settings." = "Allow local-network access for this app in Settings.";
+"Approve the app's VPN connection and try again. Check the embedded extension's signing if it cannot start." = "Approve the app's VPN connection and try again. Check the embedded extension's signing if it cannot start.";
+"Close the other device-control session and try again." = "Close the other device-control session and try again.";
+"Connection setup failed. Try connecting again." = "Connection setup failed. Try connecting again.";
+"Enable Developer Mode in Settings > Privacy & Security and complete the restart prompts." = "Enable Developer Mode in Settings > Privacy & Security and complete the restart prompts.";
+"Keep the iPhone awake with Wi-Fi enabled and reconnect the local tunnel." = "Keep the iPhone awake with Wi-Fi enabled and reconnect the local tunnel.";
+"Keep the iPhone in portrait orientation." = "Keep the iPhone in portrait orientation.";
+"Pair this iPhone in Settings, then return to the app." = "Pair this iPhone in Settings, then return to the app.";
+"Prepare this iPhone's developer services with a compatible desktop tool, then reconnect." = "Prepare this iPhone's developer services with a compatible desktop tool, then reconnect.";
+"Select a device from this app's saved pairings." = "Select a device from this app's saved pairings.";
+"Stop the tunnel before changing its addresses." = "Stop the tunnel before changing its addresses.";
+"The cell-use tunnel configuration is missing or incompatible." = "The cell-use tunnel configuration is missing or incompatible.";
+"The cell-use tunnel did not connect in time." = "The cell-use tunnel did not connect in time.";
+"The cell-use tunnel stopped before it connected." = "The cell-use tunnel stopped before it connected.";
+"The screen is connected, but input is not ready. Reconnect the session." = "The screen is connected, but input is not ready. Reconnect the session.";
+"The session ended. Connect again to start a new session." = "The session ended. Connect again to start a new session.";
+"The system could not receive a tunnel packet." = "The system could not receive a tunnel packet.";
+"Unlock the iPhone and try again." = "Unlock the iPhone and try again.";
+"Use a runtime build compatible with this iOS version." = "Use a runtime build compatible with this iOS version.";
+"Use two distinct private IPv4 addresses without subnet suffixes." = "Use two distinct private IPv4 addresses without subnet suffixes.";

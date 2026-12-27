@@ -1,10 +1,12 @@
 name: CellUseDemo
 options:
+  developmentLanguage: en
   deploymentTarget:
     iOS: "27.0"
 settings:
   base:
     SWIFT_VERSION: "6.0"
+    SWIFT_EMIT_LOC_STRINGS: YES
     SWIFT_STRICT_CONCURRENCY: complete
     IPHONEOS_DEPLOYMENT_TARGET: "27.0"
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
@@ -53,7 +55,10 @@ targets:
     type: app-extension
     platform: iOS
     sources:
-      - path: Templates/EmbeddedTunnel/PacketTunnelProvider.swift
+      - path: Templates/EmbeddedTunnel
+        excludes:
+          - "*.plist"
+          - "*.entitlements"
     configFiles:
       Debug: Config/Project.xcconfig
       Release: Config/Project.xcconfig
@@ -78,6 +83,9 @@ targets:
     configFiles:
       Debug: Config/Project.xcconfig
       Release: Config/Project.xcconfig
+    dependencies:
+      - package: CellUse
+        product: SkydiveLocalization
     settings:
       base:
         INFOPLIST_FILE: Config/Activity.plist
@@ -126,6 +134,8 @@ targets:
       Debug: Config/Project.xcconfig
       Release: Config/Project.xcconfig
     dependencies:
+      - package: CellUse
+        product: SkydiveLocalization
       - target: DeviceHubLive
         embed: false
       - framework: .build/devicehub/Rust/Artifacts/DeviceHubFFI.xcframework

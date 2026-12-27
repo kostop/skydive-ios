@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import Foundation
 import CellUse
 
@@ -106,7 +107,7 @@ struct GlideCursor {
     // without movement. Keep a physical contact down across those messages.
     mutating func contact(_ command: [String:Any]) throws -> [PhoneInputEvent]? {
         let kind = command["type"] as? String
-        let invalid = GlideError("Invalid touch sequence.")
+        let invalid = GlideError(String(localized: "Invalid touch sequence.", bundle: .skydive, locale: .skydive))
         func point(_ x: Double?, _ y: Double?) throws -> CGPoint {
             guard let x, let y, x.isFinite, y.isFinite else { throw invalid }
             return CGPoint(x: clamp(x, limit: width) / Double(width),
@@ -150,13 +151,13 @@ struct GlideCursor {
         let ty = clamp(to.y, limit: height) / Double(height)
         let action = PhoneAction.swipe(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: 0.35)
         guard action.inputValidationError == nil else {
-            throw GlideError("Swipe outside app area.")
+            throw GlideError(String(localized: "Swipe outside app area.", bundle: .skydive, locale: .skydive))
         }
         return action
     }
 
     mutating func decode(_ command: [String:Any]) throws -> PhoneAction? {
-        let invalid = GlideError("Unsupported control request")
+        let invalid = GlideError(String(localized: "Unsupported control request", bundle: .skydive, locale: .skydive))
         func axis(_ value: Any?, _ previous: Double?, _ limit: Int) throws -> Double? {
             guard let value else { return previous }
             let axis = value as? [String:Any]

@@ -3,6 +3,8 @@ set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+source Scripts/test-localization-module.sh
+compile_localization_module "$tmp"
 
 cat > "$tmp/bench.swift" <<'SWIFT'
 import Foundation
@@ -253,5 +255,5 @@ func simulateEnvelope(
 }
 SWIFT
 
-swiftc -swift-version 6 Examples/SharedBrand/SessionNote.swift Examples/CellUseDemo/{AudioHealth,ReplyPipeline}.swift "$tmp/bench.swift" -o "$tmp/bench"
+swiftc -swift-version 6 "${localization_flags[@]}" Examples/SharedBrand/SessionNote.swift Examples/CellUseDemo/{AudioHealth,ReplyPipeline}.swift "$tmp/bench.swift" -o "$tmp/bench"
 "$tmp/bench" "$tmp/work"

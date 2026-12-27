@@ -3,7 +3,9 @@ set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-swiftc -swift-version 6 -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift -o "$tmp/libCellUse.dylib" -emit-module-path "$tmp/CellUse.swiftmodule"
+source Scripts/test-localization-module.sh
+compile_localization_module "$tmp"
+swiftc -swift-version 6 "${localization_flags[@]}" -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift -o "$tmp/libCellUse.dylib" -emit-module-path "$tmp/CellUse.swiftmodule"
 cat >"$tmp/main.swift" <<'SWIFT'
 import Foundation
 import CellUse
@@ -42,5 +44,5 @@ let missing = try await agent.nextAction(for: sample(["Music"]))
 precondition(missing.action == .finish)
 print("13 Glide checks passed")
 SWIFT
-swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" Examples/CellUseDemo/GlideAgent.swift "$tmp/main.swift" -o "$tmp/check"
+swiftc -swift-version 6 "${localization_flags[@]}" -lCellUse Examples/CellUseDemo/GlideAgent.swift "$tmp/main.swift" -o "$tmp/check"
 "$tmp/check"

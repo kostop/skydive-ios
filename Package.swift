@@ -6,12 +6,15 @@ let package = Package(
     platforms: [.iOS(.v17), .macOS(.v14)],
     products: [
         .library(name: "CellUse", targets: ["CellUse"]),
-        .library(name: "CellUseTunnel", targets: ["CellUseTunnel"])
+        .library(name: "CellUseTunnel", targets: ["CellUseTunnel"]),
+        .library(name: "SkydiveLocalization", targets: ["SkydiveLocalization"])
     ],
     targets: [
-        .target(name: "CellUse"),
-        .target(name: "CellUseTunnel"),
+        .target(name: "SkydiveLocalization"),
+        .target(name: "CellUse", dependencies: ["SkydiveLocalization"]),
+        .target(name: "CellUseTunnel", dependencies: ["SkydiveLocalization"]),
         .testTarget(name: "CellUseTests", dependencies: ["CellUse"]),
-        .testTarget(name: "CellUseTunnelTests", dependencies: ["CellUseTunnel"])
+        .testTarget(name: "CellUseTunnelTests", dependencies: ["CellUseTunnel"]),
+        .testTarget(name: "SkydiveLocalizationTests", dependencies: ["SkydiveLocalization"])
     ]
 )

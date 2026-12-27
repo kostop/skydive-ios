@@ -1,0 +1,23 @@
+/* Skydive interface strings. Keep format arguments compatible across languages. */
+"A fresh screenshot is not available. Reconnect with the phone awake." = "无法获取最新屏幕画面。请保持手机唤醒并重新连接。";
+"A tunnel operation is already in progress." = "已有隧道操作正在进行。";
+"Allow local-network access for this app in Settings." = "请在“设置”中允许此 App 访问本地网络。";
+"Approve the app's VPN connection and try again. Check the embedded extension's signing if it cannot start." = "请允许此 App 建立 VPN 连接，然后重试。如果连接无法启动，请检查内嵌扩展的签名。";
+"Close the other device-control session and try again." = "请结束其他设备控制会话，然后重试。";
+"Connection setup failed. Try connecting again." = "连接设置失败，请尝试重新连接。";
+"Enable Developer Mode in Settings > Privacy & Security and complete the restart prompts." = "请前往“设置”>“隐私与安全性”，打开“开发者模式”，并按提示完成重启。";
+"Keep the iPhone awake with Wi-Fi enabled and reconnect the local tunnel." = "请保持 iPhone 唤醒并开启 Wi-Fi，然后重新连接本地隧道。";
+"Keep the iPhone in portrait orientation." = "请保持 iPhone 处于竖屏状态。";
+"Pair this iPhone in Settings, then return to the app." = "请在“设置”中配对这部 iPhone，然后返回 App。";
+"Prepare this iPhone's developer services with a compatible desktop tool, then reconnect." = "请使用兼容的电脑工具准备这部 iPhone 的开发者服务，然后重新连接。";
+"Select a device from this app's saved pairings." = "请从此 App 已保存的配对设备中选择一部设备。";
+"Stop the tunnel before changing its addresses." = "请先断开隧道，再修改地址。";
+"The cell-use tunnel configuration is missing or incompatible." = "手机控制隧道的配置缺失或不兼容。";
+"The cell-use tunnel did not connect in time." = "手机控制隧道连接超时。";
+"The cell-use tunnel stopped before it connected." = "手机控制隧道在连接完成前已断开。";
+"The screen is connected, but input is not ready. Reconnect the session." = "屏幕已连接，但操作功能尚未就绪。请重新连接会话。";
+"The session ended. Connect again to start a new session." = "会话已结束。请重新连接以开始新会话。";
+"The system could not receive a tunnel packet." = "系统无法接收隧道数据包。";
+"Unlock the iPhone and try again." = "请解锁 iPhone 后重试。";
+"Use a runtime build compatible with this iOS version." = "请使用与此 iOS 版本兼容的运行组件。";
+"Use two distinct private IPv4 addresses without subnet suffixes." = "请使用两个不同的私有 IPv4 地址，不要添加子网前缀长度。";

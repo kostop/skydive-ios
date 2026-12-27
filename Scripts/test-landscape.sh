@@ -7,9 +7,11 @@ if [ ! -d "$core" ]; then
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+source Scripts/test-localization-module.sh
+compile_localization_module "$tmp"
 swiftc -swift-version 6 -emit-module -emit-library -module-name DeviceHubCore "$core"/*.swift \
     -o "$tmp/libDeviceHubCore.dylib" -emit-module-path "$tmp/DeviceHubCore.swiftmodule"
-swiftc -swift-version 6 -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift \
+swiftc -swift-version 6 "${localization_flags[@]}" -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift \
     -o "$tmp/libCellUse.dylib" -emit-module-path "$tmp/CellUse.swiftmodule"
 cat > "$tmp/main.swift" <<'SWIFT'
 import CellUse
@@ -66,6 +68,6 @@ let interrupted = try await swipe(on: left, rotateAfterDown: true)
 precondition(interrupted == [touch(750, 500, .began), .releaseAllInput])
 print("Portrait and landscape tap, swipe, and rotation cleanup checks passed")
 SWIFT
-swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -lDeviceHubCore -Xlinker -rpath -Xlinker "$tmp" \
+swiftc -swift-version 6 "${localization_flags[@]}" -lCellUse -lDeviceHubCore \
     Examples/CellUseDemo/GlideScreenGeometry.swift "$tmp/main.swift" -o "$tmp/landscape"
 "$tmp/landscape"

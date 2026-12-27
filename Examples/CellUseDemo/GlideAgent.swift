@@ -1,3 +1,4 @@
+import SkydiveLocalization
 import Foundation
 import CellUse
 
@@ -53,7 +54,7 @@ actor GlideAgent: PhoneAgent {
     func nextAction(for observation: PhoneObservation) async throws -> PhoneDecision {
         do {
             guard observation.acceptedInputCount < 100 else {
-                await update("Action limit reached. Check the result.")
+                await update(String(localized: "Action limit reached. Check the result.", bundle: .skydive, locale: .skydive))
                 return PhoneDecision(observation: observation, action: .finish)
             }
             let prompt = """
@@ -91,11 +92,22 @@ actor GlideAgent: PhoneAgent {
                   let json = parts.first?["text"] as? String else { throw Failure.invalid }
             let action = try JSONDecoder().decode(Reply.self, from: Data(json.utf8)).validated()
             history.append(json)
-            await update(action == .finish ? "Model stopped. Check the result." : "Requested " + action.kind)
+            if action == .finish {
+                await update(String(localized: "Model stopped. Check the result.", bundle: .skydive, locale: .skydive))
+            } else {
+                let label: String = switch action {
+                case .tap: String(localized: "Tap", bundle: .skydive, locale: .skydive)
+                case .swipe: String(localized: "Swipe", bundle: .skydive, locale: .skydive)
+                case .typeText: String(localized: "Type text", bundle: .skydive, locale: .skydive)
+                case .wait: String(localized: "Wait", bundle: .skydive, locale: .skydive)
+                case .finish: String(localized: "Finish", bundle: .skydive, locale: .skydive)
+                }
+                await update(String(localized: "Requested \(label)", bundle: .skydive, locale: .skydive))
+            }
             return PhoneDecision(observation: observation, action: action)
         } catch {
-            if case Failure.http(let code) = error { await update("API error \(code). Check key and billing.") }
-            else { await update("Vision stopped. Check the connection or try a simpler task.") }
+            if case Failure.http(let code) = error { await update(String(localized: "API error \(code). Check key and billing.", bundle: .skydive, locale: .skydive)) }
+            else { await update(String(localized: "Vision stopped. Check the connection or try a simpler task.", bundle: .skydive, locale: .skydive)) }
             throw error
         }
     }

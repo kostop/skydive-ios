@@ -1,4 +1,5 @@
 import ActivityKit
+import SkydiveLocalization
 import SwiftUI
 import WidgetKit
 
@@ -26,21 +27,22 @@ private struct Badge: View {
 @main struct SkydiveWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for:SkydiveAttributes.self) { context in
+            let language = context.attributes.language
             HStack(spacing:14) {
                 Badge(size:48,turns:context.state.turns)
                 VStack(alignment:.leading,spacing:3) {
                     HStack(spacing:6) {
                         Text("Skydive").font(.headline)
                         if let note = context.state.feedbackNote, note.needsAlert {
-                            Text(context.state.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            Text(verbatim: context.state.title(in: language)).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         }
                     }
                     if let issue = context.state.issue {
-                        Text(issue.title).font(.subheadline).foregroundStyle(.secondary)
+                        Text(verbatim: issue.title(in: language)).font(.subheadline).foregroundStyle(.secondary)
                     } else if let note = context.state.feedbackNote, note.needsAlert {
                         Text(verbatim:note.text).font(.subheadline).lineLimit(3).privacySensitive()
                     } else {
-                        Text(context.state.sharingActive ? "Sharing screen and microphone" : context.state.title)
+                        Text(verbatim: context.state.sharingActive ? String(localized: "Sharing screen and microphone", bundle: language.bundle(in: .main), locale: language.locale) : context.state.title(in: language))
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
@@ -48,18 +50,19 @@ private struct Badge: View {
                 Image(systemName:"chevron.right").foregroundStyle(.secondary)
             }.padding(18)
         } dynamicIsland: { context in
-            DynamicIsland {
+            let language = context.attributes.language
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { Badge(size:40,turns:context.state.turns) }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing:3) {
                         Text("Skydive").font(.headline)
-                        Text(context.state.title).font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: context.state.title(in: language)).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment:.leading,spacing:4) {
                         if let issue = context.state.issue {
-                            Text(issue.hint).font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: issue.hint(in: language)).font(.caption).foregroundStyle(.secondary)
                         }
                         if case .feedback(let note) = context.state.phase {
                             Text(verbatim:note.text)
@@ -75,7 +78,7 @@ private struct Badge: View {
             } compactTrailing: {
                 if context.state.issue != nil {
                     Image(systemName:"exclamationmark.circle").foregroundStyle(.orange)
-                        .accessibilityLabel(context.state.title)
+                        .accessibilityLabel(context.state.title(in: language))
                 } else if let note = context.state.feedbackNote, note.needsAlert {
                     HStack(spacing:3) {
                         if note.kind == .done {
@@ -92,7 +95,7 @@ private struct Badge: View {
                     }
                     .accessibilityLabel(note.text)
                 } else if context.state.sharingActive {
-                    VoiceBars(levels:context.state.levels)
+                    VoiceBars(levels:context.state.levels,language:language)
                 } else if context.state.phase == .ready {
                     Image(systemName:"ellipsis")
                 } else {
@@ -118,6 +121,7 @@ private struct Badge: View {
 
 private struct VoiceBars: View {
     let levels: [Int]
+    let language: SkydiveLanguage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         HStack(spacing:2) {
@@ -132,7 +136,7 @@ private struct VoiceBars: View {
         .frame(width:27,height:20)
         .animation(reduceMotion ? nil : .easeOut(duration:0.12),value:levels)
         .accessibilityElement(children:.ignore)
-        .accessibilityLabel("Microphone level")
-        .accessibilityValue("\(levels.max() ?? 0) of 8")
+        .accessibilityLabel(String(localized: "Microphone level", bundle: language.bundle(in: .main), locale: language.locale))
+        .accessibilityValue(String(localized: "\(levels.max() ?? 0) of 8", bundle: language.bundle(in: .main), locale: language.locale))
     }
 }

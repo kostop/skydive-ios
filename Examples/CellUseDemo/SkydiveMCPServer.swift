@@ -750,12 +750,10 @@ final class SkydiveMCPServer {
             while ProcessInfo.processInfo.systemUptime < deadline {
                 if Task.isCancelled || !live.active { break }
                 let newNotes = live.notes(after: startNoteSeq)
-                // Ignore transient local navigation hints like "Waiting for the screen to settle."
+                // Ignore transient local navigation hints regardless of interface language.
                 let replyNotes = newNotes.filter { note in
                     if note.kind == "reply" { return true }
-                    if note.kind == "help" {
-                        return !note.text.localizedCaseInsensitiveContains("waiting for the screen to settle")
-                    }
+                    if note.kind == "help" { return !note.isTransientNavigation }
                     return false
                 }
                 if !replyNotes.isEmpty && firstReplyAt == nil {
@@ -780,7 +778,7 @@ final class SkydiveMCPServer {
         let actionsExecuted = max(0, live.inputs - startInputs)
         let collected = live.notes(after: startNoteSeq)
         let isTransientHelp: (GlideLive.CapturedNote) -> Bool = { note in
-            note.kind == "help" && note.text.localizedCaseInsensitiveContains("waiting for the screen to settle")
+            note.kind == "help" && note.isTransientNavigation
         }
         let replies = collected
             .filter { ($0.kind == "reply" || $0.kind == "help") && !isTransientHelp($0) }
