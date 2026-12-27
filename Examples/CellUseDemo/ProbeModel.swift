@@ -338,7 +338,8 @@ final class ProbeModel {
             let persistence = PairingPersistenceClient.live(
                 descriptor: .pairingVault(service: "\(Bundle.main.bundleIdentifier ?? "PhoneProbe").pairing"))
             client = DeviceHubClient.live(nativeSessions: native, configuration: configuration,
-                diagnostics: diagnostics.recorder, pairingPersistence: persistence)
+                diagnostics: diagnostics.recorder, pairingPersistence: persistence,
+                directLoopbackEndpoint: try RoutedNativeClient.directLoopbackEndpoint(for: route))
             devices = try await client!.pairedDevices()
             initialized = true
             message = "Keep LocalDevVPN enabled. Your saved pairing will be verified through the selected route."

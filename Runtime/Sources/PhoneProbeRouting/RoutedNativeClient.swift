@@ -33,6 +33,20 @@ public actor RouteDiagnostics {
 }
 
 public enum RoutedNativeClient {
+    /// Returns the fixed IPv4 loopback endpoint for local-VPN routes so paired
+    /// devices can authenticate via Pair Verify even without Wi-Fi Bonjour.
+    public static func directLoopbackEndpoint(
+        for route: ConnectionRoute
+    ) throws -> NativeResolvedEndpoint? {
+        guard route.mode == .localVPN else { return nil }
+        return try NativeResolvedEndpoint(
+            family: .ipv4,
+            address: Data(route.peerBytes),
+            scopeID: 0,
+            port: route.port(advertised: 49152)
+        )
+    }
+
     /// Change only the destination. Keep Bonjour identity, authentication tags,
     /// keys, target, and generation intact. Never fall back to unauthenticated I/O.
     static func request(_ request: NativeRemoteSessionRequest, route: ConnectionRoute)

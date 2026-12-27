@@ -10,7 +10,7 @@
     },
     "probePatch": {
       "path": "Patches/devicehub-media-diagnostics.patch",
-      "sha256": "7155d0908a1ede081ed81ffc9c071937bfe3b1cd9862b1b7e7e1cbe12a908327",
+      "sha256": "c8a42779fb142935767a91afe51e988654b75efaeb7de0d26929b851aec501b4",
       "files": {
         "Packages/DeviceHubKit/Sources/DeviceHubMedia/DeviceHubMedia.swift": {
           "before": "af3f4f88be05ee72d52458fc3462a8b25dfd83205248576695743bc23dcf3ccc",
@@ -79,6 +79,22 @@
         "Sources/DeviceHubLive/DeviceHubNativeEventDecoder.swift": {
           "before": "384b385fde80a23832b9ba1c6c2edfb904cd1ad239832be63aae0ee157b0fe93",
           "after": "30bdadd2bfd3f0d027e502e92af3a7f01181a516e1541e27e636704a990b1c75"
+        },
+        "Packages/DeviceHubKit/Sources/DeviceHubTransport/DeviceHubClientLive.swift": {
+          "before": "955d87a881015f2258857ef72dc8eb32ad383d40423789ed7c4a5a6f4386ea92",
+          "after": "9a70e4e9106fdacec1038599673a0919926cca0b603db75dfe6fcc84eac49c5d"
+        },
+        "Packages/DeviceHubKit/Sources/DeviceHubTransport/BonjourBoundary.swift": {
+          "before": "355c5bfaee380c00209f36af2b93fb98de0171e793cfe491177dde8248d37d7b",
+          "after": "f6d819a1a5489b5c97ef1e1b4aed31c8eb2ddca2c21b3b70e0903a1e7fb815ff"
+        },
+        "Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift": {
+          "before": "06b327a6d9b705798d4d55a4d78a5af5cd3b7e5edcda944b7a12f5d98bc5a92f",
+          "after": "5622665e60c718621488678e272140ec2e08d72b7421ac8ebc6295b5b1cdf6c9"
+        },
+        "Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift": {
+          "before": "d0843fbfb9b728bfe6b3e0405662dafffbb91e37bf77fc2c9e6b2ebaf66b1cca",
+          "after": "284cdad19677124ae6c4e9f19c43c46c25a481a61e9d50371a942cc59efce5c6"
         }
       }
     }

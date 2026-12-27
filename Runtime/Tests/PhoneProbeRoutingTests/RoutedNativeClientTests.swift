@@ -114,3 +114,18 @@ func missingVPNNeverCallsNativeTransport(_ status: VPNRouteStatus) async throws 
     #expect(!json.contains("synthetic-device"))
     #expect(!json.contains("synthetic-peer"))
 }
+
+@Test func directLoopbackEndpointOnlyAppliesToLocalVPNMode() throws {
+    let vpnRoute = try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1/32")
+    let endpoint = try #require(try RoutedNativeClient.directLoopbackEndpoint(for: vpnRoute))
+    #expect(endpoint.family == .ipv4)
+    #expect(endpoint.address == Data([10, 7, 0, 1]))
+    #expect(endpoint.scopeID == 0)
+    #expect(endpoint.port == 49152)
+
+    let directRoute = try ConnectionRoute(mode: .direct, peer: "")
+    #expect(try RoutedNativeClient.directLoopbackEndpoint(for: directRoute) == nil)
+
+    let advertisedRoute = try ConnectionRoute(mode: .vpnAdvertisedPort, peer: "10.7.0.1")
+    #expect(try RoutedNativeClient.directLoopbackEndpoint(for: advertisedRoute) == nil)
+}

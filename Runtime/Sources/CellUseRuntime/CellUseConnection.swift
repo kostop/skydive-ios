@@ -56,7 +56,8 @@ import UIKit
             controllerModel: "Mac17,7", remoteTargetPolicy: .authenticatedDevices)
         let persistence = PairingPersistenceClient.live(descriptor: .pairingVault(service: configuration.pairingService))
         let client = DeviceHubClient.live(nativeSessions: native, configuration: transport,
-            diagnostics: recorder, pairingPersistence: persistence)
+            diagnostics: recorder, pairingPersistence: persistence,
+            directLoopbackEndpoint: try RoutedNativeClient.directLoopbackEndpoint(for: route))
         driver = NativeConnectionDriver(client: client,
             tunnel: CellUseTunnelController(providerBundleIdentifier: configuration.providerBundleIdentifier),
             configuration: configuration.tunnel, displayName: configuration.appName)

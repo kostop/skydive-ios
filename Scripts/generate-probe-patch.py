@@ -842,6 +842,1079 @@ change('Sources/DeviceHubLive/DeviceHubNativeEventDecoder.swift', [
 '''),
 ])
 
+change('Packages/DeviceHubKit/Sources/DeviceHubTransport/DeviceHubClientLive.swift', [
+    ('''    @MainActor
+    public static func live(
+        nativeSessions: NativeSessionClient,
+        configuration: DeviceHubTransportConfiguration,
+        diagnostics: DiagnosticRecorder,
+        requestDiagnosticsUpload:
+        @escaping @Sendable () async -> Void = {},
+        pairingPersistence: PairingPersistenceClient = .liveValue
+    ) -> Self {
+        let diagnosticsPipeline = DeviceHubTransportDiagnosticsPipeline(
+            recorder: diagnostics,
+            requestUpload: requestDiagnosticsUpload
+        )
+        let bonjour = RemotePairingBonjourTransport.live(
+            pairingPersistence: pairingPersistence,
+            diagnostics: diagnostics,
+            verifyCandidate: { deviceID, service in
+                await verifyRemotePairingCandidate(
+                    deviceID: deviceID,
+                    service: service,
+                    nativeSessions: nativeSessions,
+                    pairingPersistence: pairingPersistence
+                )
+            }
+        )
+''',
+     '''    @MainActor
+    public static func live(
+        nativeSessions: NativeSessionClient,
+        configuration: DeviceHubTransportConfiguration,
+        diagnostics: DiagnosticRecorder,
+        requestDiagnosticsUpload:
+        @escaping @Sendable () async -> Void = {},
+        pairingPersistence: PairingPersistenceClient = .liveValue,
+        directLoopbackEndpoint: NativeResolvedEndpoint? = nil
+    ) -> Self {
+        let diagnosticsPipeline = DeviceHubTransportDiagnosticsPipeline(
+            recorder: diagnostics,
+            requestUpload: requestDiagnosticsUpload
+        )
+        let bonjour = RemotePairingBonjourTransport.live(
+            pairingPersistence: pairingPersistence,
+            diagnostics: diagnostics,
+            verifyCandidate: { deviceID, service in
+                await verifyRemotePairingCandidate(
+                    deviceID: deviceID,
+                    service: service,
+                    nativeSessions: nativeSessions,
+                    pairingPersistence: pairingPersistence
+                )
+            },
+            verifyCandidateOutcome: { deviceID, service in
+                await verifyRemotePairingCandidateOutcome(
+                    deviceID: deviceID,
+                    service: service,
+                    nativeSessions: nativeSessions,
+                    pairingPersistence: pairingPersistence
+                )
+            },
+            directLoopbackEndpoint: directLoopbackEndpoint
+        )
+'''),
+    ('''func verifyRemotePairingCandidate(
+    deviceID: DeviceID,
+    service: ValidatedRemotePairingService,
+    nativeSessions: NativeSessionClient,
+    pairingPersistence: PairingPersistenceClient
+) async -> Bool {
+    guard !Task.isCancelled else {
+        return false
+    }
+
+    var hintMatched = false
+    do {
+        let records = try await pairingPersistence.pairingRecords()
+        guard let record = records.first(where: {
+            $0.deviceID == deviceID
+        }) else {
+            return false
+        }
+        let expectedTag = RemotePairingAuthTag.compute(
+            alternateIRK: record.peerAlternateIRK.withUnsafeBytes { Data($0) },
+            serviceIdentifier: service.identifier
+        )
+        hintMatched = service.authTags.contains(expectedTag)
+        guard hintMatched else {
+            return false
+        }
+        let request = try await NativeRemoteSessionRequest(
+            generation: SessionGeneration(rawValue: UUID()),
+            controller: nativeController(
+                pairingPersistence.loadOrCreateControllerIdentity()
+            ),
+            target: nativeTarget(record),
+            service: nativeService(service)
+        )
+        try await nativeSessions.verifyRemotePairing(request)
+        guard !Task.isCancelled else {
+            return false
+        }
+        if case .provisionalAfterVerifiedM5 = record.completion {
+            _ = try await pairingPersistence.commitM6(deviceID, Date())
+        }
+        return !Task.isCancelled
+    } catch {
+        if let failure = error as? NativeSessionFailure {
+            candidateVerificationLogger.error(
+                """
+                Pair Verify candidate failed \\
+                code=\\(failure.code, privacy: .public) \\
+                stage=\\(failure.stage, privacy: .public) \\
+                authTagHintMatched=\\(hintMatched, privacy: .public)
+                """
+            )
+        }
+        return false
+    }
+}
+''',
+     '''func verifyRemotePairingCandidate(
+    deviceID: DeviceID,
+    service: ValidatedRemotePairingService,
+    nativeSessions: NativeSessionClient,
+    pairingPersistence: PairingPersistenceClient
+) async -> Bool {
+    await verifyRemotePairingCandidateOutcome(
+        deviceID: deviceID,
+        service: service,
+        nativeSessions: nativeSessions,
+        pairingPersistence: pairingPersistence
+    ) == .verified
+}
+
+func verifyRemotePairingCandidateOutcome(
+    deviceID: DeviceID,
+    service: ValidatedRemotePairingService,
+    nativeSessions: NativeSessionClient,
+    pairingPersistence: PairingPersistenceClient
+) async -> RemotePairingBonjourTransport.CandidateVerificationOutcome {
+    guard !Task.isCancelled else {
+        return .terminalFailure
+    }
+
+    var hintMatched = false
+    do {
+        let records = try await pairingPersistence.pairingRecords()
+        guard let record = records.first(where: {
+            $0.deviceID == deviceID
+        }) else {
+            return .terminalFailure
+        }
+        let expectedTag = RemotePairingAuthTag.compute(
+            alternateIRK: record.peerAlternateIRK.withUnsafeBytes { Data($0) },
+            serviceIdentifier: service.identifier
+        )
+        hintMatched = service.authTags.contains(expectedTag)
+        guard hintMatched else {
+            return .terminalFailure
+        }
+        let request = try await NativeRemoteSessionRequest(
+            generation: SessionGeneration(rawValue: UUID()),
+            controller: nativeController(
+                pairingPersistence.loadOrCreateControllerIdentity()
+            ),
+            target: nativeTarget(record),
+            service: nativeService(service)
+        )
+        try await nativeSessions.verifyRemotePairing(request)
+        guard !Task.isCancelled else {
+            return .terminalFailure
+        }
+        if case .provisionalAfterVerifiedM5 = record.completion {
+            _ = try await pairingPersistence.commitM6(deviceID, Date())
+        }
+        return Task.isCancelled ? .terminalFailure : .verified
+    } catch {
+        if let failure = error as? NativeSessionFailure {
+            candidateVerificationLogger.error(
+                """
+                Pair Verify candidate failed \\
+                code=\\(failure.code, privacy: .public) \\
+                stage=\\(failure.stage, privacy: .public) \\
+                authTagHintMatched=\\(hintMatched, privacy: .public)
+                """
+            )
+            return failure.retryable ? .retryableFailure : .terminalFailure
+        }
+        return .terminalFailure
+    }
+}
+'''),
+])
+
+change('Packages/DeviceHubKit/Sources/DeviceHubTransport/BonjourBoundary.swift', [
+    ('''enum BonjourTransportObservation: Equatable, Sendable {
+    case ambiguousAnnouncement
+    case malformedAnnouncement
+    case resolutionFailed
+    case unknownAnnouncement
+}
+''',
+     '''enum BonjourTransportObservation: Equatable, Sendable {
+    case ambiguousAnnouncement
+    case localNetworkDenied
+    case malformedAnnouncement
+    case resolutionFailed
+    case unknownAnnouncement
+}
+'''),
+])
+
+change('Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift', [
+    ('''    typealias CandidateVerifier =
+        @Sendable (
+            DeviceID,
+            ValidatedRemotePairingService
+        ) async -> Bool
+
+    struct BrowsingState {
+        let continuation:
+            AsyncThrowingStream<
+                [RemotePairingAvailability],
+                Error
+            >.Continuation
+        var didStart = false
+        var knownDevices: [KnownRemotePairingDevice]
+''',
+     '''    enum CandidateVerificationOutcome: Equatable, Sendable {
+        case verified
+        case retryableFailure
+        case terminalFailure
+    }
+
+    typealias CandidateVerifier =
+        @Sendable (
+            DeviceID,
+            ValidatedRemotePairingService
+        ) async -> Bool
+    typealias CandidateOutcomeVerifier =
+        @Sendable (
+            DeviceID,
+            ValidatedRemotePairingService
+        ) async -> CandidateVerificationOutcome
+
+    struct BrowsingState {
+        let continuation:
+            AsyncThrowingStream<
+                [RemotePairingAvailability],
+                Error
+            >.Continuation
+        var browserFailed = false
+        var didStart = false
+        var directLoopbackRetryCount = 0
+        var directLoopbackServiceKeys: Set<String> = []
+        var retryableDirectLoopbackServiceKeys: Set<String> = []
+        var knownDevices: [KnownRemotePairingDevice]
+'''),
+    ('''    private let browser: BonjourBrowserClient
+    var activeCandidateDeviceID: DeviceID?
+''',
+     '''    private static let maxDirectLoopbackRetries = 8
+    private static let directLoopbackRetryDelay: Duration = .milliseconds(2500)
+    private let browser: BonjourBrowserClient
+    let directLoopbackEndpoint: NativeResolvedEndpoint?
+    var directLoopbackRetryTask: Task<Void, Never>?
+    var directLoopbackRetryToken: UUID?
+    var activeCandidateDeviceID: DeviceID?
+'''),
+    ('''    let verifyCandidate: CandidateVerifier
+
+    init(
+        loadKnownDevices:
+        @escaping @Sendable () async throws
+            -> [KnownRemotePairingDevice],
+        loadPairableHostIdentity:
+        @escaping @Sendable () async throws -> PairableHostIdentity,
+        browser: BonjourBrowserClient,
+        publisher: BonjourPublisherClient,
+        verifyCandidate: @escaping CandidateVerifier,
+        observe: @escaping DiagnosticSink,
+        reportDiagnosticsFailure: @escaping @Sendable () -> Void = {}
+    ) {
+        self.browser = browser
+        self.loadKnownDevices = loadKnownDevices
+        self.loadPairableHostIdentity = loadPairableHostIdentity
+        self.observe = { observation in
+            do {
+                try await observe(observation)
+            } catch {
+                reportDiagnosticsFailure()
+            }
+        }
+        self.publisher = publisher
+        self.verifyCandidate = verifyCandidate
+    }
+''',
+     '''    let verifyCandidate: CandidateVerifier
+    let verifyCandidateOutcome: CandidateOutcomeVerifier
+
+    init(
+        loadKnownDevices:
+        @escaping @Sendable () async throws
+            -> [KnownRemotePairingDevice],
+        loadPairableHostIdentity:
+        @escaping @Sendable () async throws -> PairableHostIdentity,
+        browser: BonjourBrowserClient,
+        publisher: BonjourPublisherClient,
+        verifyCandidate: @escaping CandidateVerifier,
+        observe: @escaping DiagnosticSink,
+        reportDiagnosticsFailure: @escaping @Sendable () -> Void = {},
+        verifyCandidateOutcome: CandidateOutcomeVerifier? = nil,
+        directLoopbackEndpoint: NativeResolvedEndpoint? = nil
+    ) {
+        self.browser = browser
+        self.directLoopbackEndpoint = directLoopbackEndpoint
+        self.loadKnownDevices = loadKnownDevices
+        self.loadPairableHostIdentity = loadPairableHostIdentity
+        self.observe = { observation in
+            do {
+                try await observe(observation)
+            } catch {
+                reportDiagnosticsFailure()
+            }
+        }
+        self.publisher = publisher
+        self.verifyCandidate = verifyCandidate
+        self.verifyCandidateOutcome = verifyCandidateOutcome ?? { deviceID, service in
+            await verifyCandidate(deviceID, service) ? .verified : .terminalFailure
+        }
+    }
+'''),
+    ('''    @MainActor
+    static func live(
+        pairingPersistence: PairingPersistenceClient,
+        diagnostics: DiagnosticRecorder,
+        verifyCandidate: @escaping CandidateVerifier
+    ) -> RemotePairingBonjourTransport {
+''',
+     '''    @MainActor
+    static func live(
+        pairingPersistence: PairingPersistenceClient,
+        diagnostics: DiagnosticRecorder,
+        verifyCandidate: @escaping CandidateVerifier,
+        verifyCandidateOutcome: CandidateOutcomeVerifier? = nil,
+        directLoopbackEndpoint: NativeResolvedEndpoint? = nil
+    ) -> RemotePairingBonjourTransport {
+'''),
+    ('''            reportDiagnosticsFailure: {
+                reportTransportDiagnosticsFailure(.locating)
+            }
+        )
+    }
+''',
+     '''            reportDiagnosticsFailure: {
+                reportTransportDiagnosticsFailure(.locating)
+            },
+            verifyCandidateOutcome: verifyCandidateOutcome,
+            directLoopbackEndpoint: directLoopbackEndpoint
+        )
+    }
+'''),
+    ('''    func claimDevice(_ deviceID: DeviceID) async {
+        guard claimedDeviceIDs.insert(deviceID).inserted else {
+            return
+        }
+        if activeCandidateDeviceID == deviceID {
+            await stopCandidateVerification()
+        }
+        guard var state = browsingState else {
+            return
+        }
+        removePendingVerification(
+            for: deviceID,
+            state: &state
+        )
+        browsingState = state
+        yieldAvailability(state)
+        startCandidateVerificationIfNeeded(token: state.token)
+    }
+
+    /// Releases live-session ownership and reauthenticates any retained
+    /// announcement that changed while the target was claimed.
+    func releaseDevice(_ deviceID: DeviceID) {
+        guard claimedDeviceIDs.remove(deviceID) != nil,
+              var state = browsingState
+        else {
+            return
+        }
+        for serviceKey in state.servicesByName.keys.sorted()
+            where state.matchesByServiceName[serviceKey] != deviceID
+            && resolvedDeviceID(
+                for: serviceKey,
+                state: state
+            ) == deviceID
+        {
+            state.rejectedServiceNames.remove(serviceKey)
+            enqueueCandidateVerification(
+                serviceKey,
+                state: &state
+            )
+        }
+        browsingState = state
+        yieldAvailability(state)
+        startCandidateVerificationIfNeeded(token: state.token)
+    }
+''',
+     '''    func claimDevice(_ deviceID: DeviceID) async {
+        guard claimedDeviceIDs.insert(deviceID).inserted else {
+            return
+        }
+        cancelDirectLoopbackRetry()
+        if activeCandidateDeviceID == deviceID
+            || (directLoopbackEndpoint != nil && activeCandidateServiceKey != nil)
+        {
+            await stopCandidateVerification()
+        }
+        guard var state = browsingState else {
+            return
+        }
+        if directLoopbackEndpoint != nil {
+            state.pendingVerificationServiceNames.removeAll()
+            state.queuedVerificationServiceNames.removeAll()
+        } else {
+            removePendingVerification(
+                for: deviceID,
+                state: &state
+            )
+        }
+        browsingState = state
+        yieldAvailability(state)
+        startCandidateVerificationIfNeeded(token: state.token)
+    }
+
+    /// Releases live-session ownership and reauthenticates any retained
+    /// announcement that changed while the target was claimed.
+    func releaseDevice(_ deviceID: DeviceID) {
+        guard claimedDeviceIDs.remove(deviceID) != nil,
+              var state = browsingState
+        else {
+            return
+        }
+        cancelDirectLoopbackRetry()
+        state.directLoopbackRetryCount = 0
+        for key in state.directLoopbackServiceKeys {
+            let wasMatched = state.matchesByServiceName[key] == deviceID
+            if wasMatched {
+                state.matchesByServiceName.removeValue(forKey: key)
+            }
+            if wasMatched || resolvedDeviceID(for: key, state: state) == deviceID {
+                state.rejectedServiceNames.remove(key)
+                state.retryableDirectLoopbackServiceKeys.remove(key)
+            }
+        }
+        if directLoopbackEndpoint != nil {
+            if claimedDeviceIDs.isEmpty {
+                let retryableKeys = state.retryableDirectLoopbackServiceKeys
+                state.retryableDirectLoopbackServiceKeys.removeAll()
+                for key in retryableKeys {
+                    state.rejectedServiceNames.remove(key)
+                }
+                for serviceKey in state.servicesByName.keys.sorted()
+                    where state.matchesByServiceName[serviceKey] == nil
+                {
+                    if !state.directLoopbackServiceKeys.contains(serviceKey)
+                        && resolvedDeviceID(
+                            for: serviceKey,
+                            state: state
+                        ) == deviceID
+                    {
+                        state.rejectedServiceNames.remove(serviceKey)
+                    }
+                    enqueueCandidateVerification(
+                        serviceKey,
+                        state: &state
+                    )
+                }
+            }
+        } else {
+            for serviceKey in state.servicesByName.keys.sorted()
+                where state.matchesByServiceName[serviceKey] != deviceID
+                && resolvedDeviceID(
+                    for: serviceKey,
+                    state: state
+                ) == deviceID
+            {
+                state.rejectedServiceNames.remove(serviceKey)
+                enqueueCandidateVerification(
+                    serviceKey,
+                    state: &state
+                )
+            }
+        }
+        browsingState = state
+        yieldAvailability(state)
+        startCandidateVerificationIfNeeded(token: state.token)
+    }
+'''),
+    ('''        await stopCandidateVerification()
+        guard
+            var state = browsingState,
+            state.token == browsingToken
+        else {
+            return
+        }
+        state.knownDevices = knownDevices
+        state.matchesByServiceName.removeAll()
+        state.pendingVerificationServiceNames.removeAll()
+        state.queuedVerificationServiceNames.removeAll()
+        state.rejectedServiceNames.removeAll()
+        var observations: [BonjourTransportObservation] = []
+        for serviceName in state.servicesByName.keys.sorted() {
+''',
+     '''        cancelDirectLoopbackRetry()
+        await stopCandidateVerification()
+        guard
+            var state = browsingState,
+            state.token == browsingToken
+        else {
+            return
+        }
+        guard state.didStart else {
+            state.knownDevices = knownDevices
+            browsingState = state
+            return
+        }
+        state.knownDevices = knownDevices
+        state.directLoopbackRetryCount = 0
+        state.matchesByServiceName.removeAll()
+        state.pendingVerificationServiceNames.removeAll()
+        state.queuedVerificationServiceNames.removeAll()
+        state.rejectedServiceNames.removeAll()
+        state.retryableDirectLoopbackServiceKeys.removeAll()
+        for key in state.directLoopbackServiceKeys {
+            state.servicesByName.removeValue(forKey: key)
+            state.revisionsByServiceName.removeValue(forKey: key)
+        }
+        state.directLoopbackServiceKeys.removeAll()
+        var observations: [BonjourTransportObservation] = []
+        for serviceName in state.servicesByName.keys.sorted() {
+'''),
+    ('''        browsingState = state
+        yieldAvailability(state)
+        startCandidateVerificationIfNeeded(token: state.token)
+
+        for observation in observations {
+''',
+     '''        enqueueDirectLoopbackCandidates(in: &state)
+        browsingState = state
+        yieldAvailability(state)
+        startCandidateVerificationIfNeeded(token: state.token)
+
+        for observation in observations {
+'''),
+    ('''        do {
+            try await browser.start { [weak self] event in
+                Task {
+                    await self?.receiveBrowserEvent(event, token: token)
+                }
+            }
+        } catch {
+            await finishAvailability(
+                token: token,
+                error: .browserStartFailed(code: error.code)
+            )
+            return
+        }
+
+        guard var state = browsingState, state.token == token else {
+            return
+        }
+        state.didStart = true
+        let pendingEvents = state.pendingEvents
+        state.pendingEvents.removeAll()
+        browsingState = state
+        state.continuation.yield(
+            availabilitySnapshot(
+                knownDevices: state.knownDevices,
+                reachableDeviceIDs: claimedDeviceIDs
+            )
+        )
+        for event in pendingEvents {
+            await receiveBrowserEvent(event, token: token)
+        }
+    }
+''',
+     '''        var browserStartFailed = false
+        do {
+            try await browser.start { [weak self] event in
+                Task {
+                    await self?.receiveBrowserEvent(event, token: token)
+                }
+            }
+        } catch {
+            if directLoopbackEndpoint == nil {
+                await finishAvailability(
+                    token: token,
+                    error: .browserStartFailed(code: error.code)
+                )
+                return
+            }
+            browserStartFailed = true
+            await browser.stop()
+            await record(
+                error.code == -65570 ? .localNetworkDenied : .resolutionFailed
+            )
+        }
+
+        guard var state = browsingState, state.token == token else {
+            return
+        }
+        state.browserFailed = browserStartFailed
+        state.didStart = true
+        let pendingEvents = browserStartFailed ? [] : state.pendingEvents
+        state.pendingEvents.removeAll()
+        if directLoopbackEndpoint != nil {
+            enqueueDirectLoopbackCandidates(in: &state)
+        }
+        browsingState = state
+        state.continuation.yield(
+            availabilitySnapshot(
+                knownDevices: state.knownDevices,
+                reachableDeviceIDs: claimedDeviceIDs
+            )
+        )
+        for event in pendingEvents {
+            await receiveBrowserEvent(event, token: token)
+        }
+        if browsingState?.token == token {
+            startCandidateVerificationIfNeeded(token: token)
+        }
+    }
+
+    func cancelDirectLoopbackRetry() {
+        directLoopbackRetryToken = nil
+        directLoopbackRetryTask?.cancel()
+        directLoopbackRetryTask = nil
+    }
+
+    func scheduleDirectLoopbackRetryIfNeeded(browsingToken: UUID) {
+        guard
+            directLoopbackEndpoint != nil,
+            claimedDeviceIDs.isEmpty,
+            directLoopbackRetryTask == nil,
+            var state = browsingState,
+            state.token == browsingToken,
+            state.directLoopbackRetryCount < Self.maxDirectLoopbackRetries
+        else {
+            return
+        }
+        state.directLoopbackRetryCount += 1
+        browsingState = state
+        let retryToken = UUID()
+        directLoopbackRetryToken = retryToken
+        directLoopbackRetryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: Self.directLoopbackRetryDelay)
+            } catch {
+                return
+            }
+            await self?.retryRejectedDirectLoopbackCandidates(
+                browsingToken: browsingToken,
+                retryToken: retryToken
+            )
+        }
+    }
+
+    private func retryRejectedDirectLoopbackCandidates(
+        browsingToken: UUID,
+        retryToken: UUID
+    ) {
+        guard directLoopbackRetryToken == retryToken else {
+            return
+        }
+        directLoopbackRetryToken = nil
+        directLoopbackRetryTask = nil
+        guard
+            !Task.isCancelled,
+            directLoopbackEndpoint != nil,
+            claimedDeviceIDs.isEmpty,
+            var state = browsingState,
+            state.token == browsingToken
+        else {
+            return
+        }
+        for key in state.retryableDirectLoopbackServiceKeys.sorted()
+            where state.directLoopbackServiceKeys.contains(key)
+            && state.servicesByName[key] != nil
+            && state.matchesByServiceName[key] == nil
+            && state.rejectedServiceNames.contains(key)
+            && activeCandidateServiceKey != key
+        {
+            state.retryableDirectLoopbackServiceKeys.remove(key)
+            state.rejectedServiceNames.remove(key)
+            enqueueCandidateVerification(key, state: &state)
+        }
+        browsingState = state
+        startCandidateVerificationIfNeeded(token: browsingToken)
+    }
+
+    /// Seeds direct local-VPN candidates for saved paired devices so discovery
+    /// does not require Wi-Fi Bonjour advertisements. Pair Verify remains the
+    /// full cryptographic authentication boundary before reachability is emitted.
+    private func enqueueDirectLoopbackCandidates(in state: inout BrowsingState) {
+        guard let endpoint = directLoopbackEndpoint else {
+            return
+        }
+        for key in state.directLoopbackServiceKeys {
+            state.servicesByName.removeValue(forKey: key)
+            state.matchesByServiceName.removeValue(forKey: key)
+            state.pendingVerificationServiceNames.removeAll { $0 == key }
+            state.queuedVerificationServiceNames.remove(key)
+            state.rejectedServiceNames.remove(key)
+            state.retryableDirectLoopbackServiceKeys.remove(key)
+            state.revisionsByServiceName.removeValue(forKey: key)
+        }
+        state.directLoopbackServiceKeys.removeAll()
+        state.retryableDirectLoopbackServiceKeys.removeAll()
+        for device in state.knownDevices {
+            let identifier = UUID().uuidString
+            let authTag = device.authTag(for: identifier)
+            guard
+                let txtRecord = try? RemotePairingTXTCodec.encode([
+                    RemotePairingTXTEntry(key: .identifier, value: identifier),
+                    RemotePairingTXTEntry(
+                        key: .authTag,
+                        value: authTag.base64EncodedString()
+                    ),
+                    RemotePairingTXTEntry(key: .flags, value: "0"),
+                    RemotePairingTXTEntry(key: .version, value: "26"),
+                    RemotePairingTXTEntry(key: .minimumVersion, value: "8")
+                ]),
+                let service = try? ValidatedRemotePairingService(
+                    serviceName: identifier,
+                    hostName: "local-loopback.local.",
+                    port: Int(endpoint.port),
+                    resolvedEndpoints: [endpoint],
+                    txtRecord: txtRecord
+                )
+            else {
+                continue
+            }
+            let serviceKey = identifier.lowercased()
+            state.nextCandidateRevision &+= 1
+            state.revisionsByServiceName[serviceKey] = state.nextCandidateRevision
+            state.servicesByName[serviceKey] = service
+            state.directLoopbackServiceKeys.insert(serviceKey)
+            enqueueCandidateVerification(serviceKey, state: &state)
+        }
+    }
+'''),
+    ('''        switch event {
+        case let .failed(failure):
+            await finishAvailability(
+                token: token,
+                error: .browserFailed(code: failure.code)
+            )
+''',
+     '''        guard !state.browserFailed else {
+            return
+        }
+
+        switch event {
+        case let .failed(failure):
+            if directLoopbackEndpoint != nil {
+                state.browserFailed = true
+                let bonjourKeys = Set(
+                    state.servicesByName.keys.filter {
+                        !state.directLoopbackServiceKeys.contains($0)
+                    }
+                )
+                var removedAnyMatch = false
+                for key in bonjourKeys {
+                    if state.matchesByServiceName.removeValue(forKey: key) != nil {
+                        removedAnyMatch = true
+                    }
+                    state.servicesByName.removeValue(forKey: key)
+                    state.revisionsByServiceName.removeValue(forKey: key)
+                    state.rejectedServiceNames.remove(key)
+                }
+                state.pendingVerificationServiceNames.removeAll {
+                    bonjourKeys.contains($0)
+                }
+                state.queuedVerificationServiceNames.subtract(bonjourKeys)
+                browsingState = state
+                await browser.stop()
+                if browsingState?.token == token,
+                   let activeKey = activeCandidateServiceKey,
+                   bonjourKeys.contains(activeKey)
+                {
+                    await stopCandidateVerification()
+                }
+                if let latestState = browsingState,
+                   latestState.token == token
+                {
+                    if removedAnyMatch {
+                        yieldAvailability(latestState)
+                    }
+                    startCandidateVerificationIfNeeded(token: token)
+                }
+                await record(
+                    failure.code == -65570
+                        ? .localNetworkDenied
+                        : .resolutionFailed
+                )
+                return
+            }
+            await finishAvailability(
+                token: token,
+                error: .browserFailed(code: failure.code)
+            )
+'''),
+    ('''            let serviceKey = serviceName.lowercased()
+            let removedMatch = state.matchesByServiceName.removeValue(
+                forKey: serviceKey
+            )
+            state.servicesByName.removeValue(forKey: serviceKey)
+''',
+     '''            let serviceKey = serviceName.lowercased()
+            state.directLoopbackServiceKeys.remove(serviceKey)
+            state.retryableDirectLoopbackServiceKeys.remove(serviceKey)
+            let removedMatch = state.matchesByServiceName.removeValue(
+                forKey: serviceKey
+            )
+            state.servicesByName.removeValue(forKey: serviceKey)
+'''),
+    ('''        guard
+            state.servicesByName[serviceKey] != nil
+            || state.servicesByName.count < 64
+        else {
+            await record(.unknownAnnouncement)
+            return
+        }
+''',
+     '''        let bonjourServiceCount = state.servicesByName.keys.filter {
+            !state.directLoopbackServiceKeys.contains($0)
+        }.count
+        guard
+            state.servicesByName[serviceKey] != nil
+            || bonjourServiceCount < 64
+        else {
+            await record(.unknownAnnouncement)
+            return
+        }
+'''),
+    ('''        if needsActiveCancellation {
+            await stopCandidateVerification()
+            guard
+                let currentState = browsingState,
+                currentState.token == token,
+                currentState.servicesByName[serviceKey] == service
+            else {
+                return
+            }
+            state = currentState
+        }
+''',
+     '''        if needsActiveCancellation {
+            await stopCandidateVerification()
+            guard
+                let currentState = browsingState,
+                currentState.token == token
+            else {
+                return
+            }
+            guard currentState.servicesByName[serviceKey] == service else {
+                startCandidateVerificationIfNeeded(token: token)
+                return
+            }
+            state = currentState
+        }
+'''),
+    ('''        browsingState = nil
+        await stopCandidateVerification()
+        await browser.stop()
+    }
+
+    private func finishAvailability(
+        token: UUID,
+        error: RemotePairingBonjourError?
+    ) async {
+        guard let state = browsingState, state.token == token else {
+            return
+        }
+        browsingState = nil
+        await stopCandidateVerification()
+''',
+     '''        browsingState = nil
+        cancelDirectLoopbackRetry()
+        await stopCandidateVerification()
+        await browser.stop()
+    }
+
+    private func finishAvailability(
+        token: UUID,
+        error: RemotePairingBonjourError?
+    ) async {
+        guard let state = browsingState, state.token == token else {
+            return
+        }
+        browsingState = nil
+        cancelDirectLoopbackRetry()
+        await stopCandidateVerification()
+'''),
+    ('''        case .ambiguousAnnouncement:
+            .peerAuthenticationFailed
+        case .malformedAnnouncement:
+''',
+     '''        case .ambiguousAnnouncement:
+            .peerAuthenticationFailed
+        case .localNetworkDenied:
+            .localNetworkDenied
+        case .malformedAnnouncement:
+'''),
+])
+
+change('Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift', [
+    ('''            let deviceID = resolvedDeviceID(
+                for: serviceKey,
+                state: state
+            ),
+            !claimedDeviceIDs.contains(deviceID)
+        else {
+            return
+        }
+''',
+     '''            let deviceID = resolvedDeviceID(
+                for: serviceKey,
+                state: state
+            ),
+            !claimedDeviceIDs.contains(deviceID),
+            !(directLoopbackEndpoint != nil && !claimedDeviceIDs.isEmpty)
+        else {
+            return
+        }
+'''),
+    ('''            case let .job(job):
+                let didVerify = await verifyCandidate(
+                    job.deviceID,
+                    job.service
+                )
+                guard !Task.isCancelled else {
+                    break
+                }
+                await completeCandidateVerification(
+                    job,
+                    verifiedDeviceID: didVerify ? job.deviceID : nil,
+                    browsingToken: browsingToken,
+                    taskToken: taskToken
+                )
+''',
+     '''            case let .job(job):
+                let outcome = await verifyCandidateOutcome(
+                    job.deviceID,
+                    job.service
+                )
+                guard !Task.isCancelled else {
+                    break
+                }
+                await completeCandidateVerification(
+                    job,
+                    outcome: outcome,
+                    browsingToken: browsingToken,
+                    taskToken: taskToken
+                )
+'''),
+    ('''            guard
+                let service = state.servicesByName[serviceKey],
+                let revision = state.revisionsByServiceName[serviceKey]
+            else {
+                continue
+            }
+''',
+     '''            guard
+                let service = state.servicesByName[serviceKey],
+                let revision = state.revisionsByServiceName[serviceKey],
+                state.matchesByServiceName[serviceKey] == nil,
+                !(directLoopbackEndpoint != nil && !claimedDeviceIDs.isEmpty)
+            else {
+                continue
+            }
+'''),
+    ('''    private func completeCandidateVerification(
+        _ job: CandidateVerificationJob,
+        verifiedDeviceID: DeviceID?,
+        browsingToken: UUID,
+        taskToken: UUID
+    ) async {
+        guard
+            candidateVerificationToken == taskToken,
+            var state = browsingState,
+            state.token == browsingToken,
+            state.revisionsByServiceName[job.serviceKey] == job.revision,
+            state.servicesByName[job.serviceKey] == job.service,
+            !claimedDeviceIDs.contains(job.deviceID)
+        else {
+            return
+        }
+
+        activeCandidateDeviceID = nil
+        activeCandidateServiceKey = nil
+        if let verifiedDeviceID {
+            state.rejectedServiceNames.remove(job.serviceKey)
+            state.matchesByServiceName[job.serviceKey] = verifiedDeviceID
+            browsingState = state
+            yieldAvailability(state)
+        } else {
+            state.rejectedServiceNames.insert(job.serviceKey)
+            browsingState = state
+            await record(.unknownAnnouncement)
+        }
+    }
+''',
+     '''    private func completeCandidateVerification(
+        _ job: CandidateVerificationJob,
+        outcome: CandidateVerificationOutcome,
+        browsingToken: UUID,
+        taskToken: UUID
+    ) async {
+        guard
+            candidateVerificationToken == taskToken,
+            var state = browsingState,
+            state.token == browsingToken,
+            state.revisionsByServiceName[job.serviceKey] == job.revision,
+            state.servicesByName[job.serviceKey] == job.service,
+            !claimedDeviceIDs.contains(job.deviceID),
+            !(directLoopbackEndpoint != nil && !claimedDeviceIDs.isEmpty)
+        else {
+            return
+        }
+
+        activeCandidateDeviceID = nil
+        activeCandidateServiceKey = nil
+        let isDirectLoopback = state.directLoopbackServiceKeys.contains(
+            job.serviceKey
+        )
+        switch outcome {
+        case .verified:
+            state.rejectedServiceNames.remove(job.serviceKey)
+            state.retryableDirectLoopbackServiceKeys.remove(job.serviceKey)
+            state.matchesByServiceName[job.serviceKey] = job.deviceID
+            if isDirectLoopback {
+                state.directLoopbackRetryCount = 0
+                if state.retryableDirectLoopbackServiceKeys.isEmpty {
+                    cancelDirectLoopbackRetry()
+                }
+            }
+            browsingState = state
+            yieldAvailability(state)
+        case .retryableFailure:
+            state.rejectedServiceNames.insert(job.serviceKey)
+            if isDirectLoopback {
+                state.retryableDirectLoopbackServiceKeys.insert(job.serviceKey)
+                browsingState = state
+                scheduleDirectLoopbackRetryIfNeeded(
+                    browsingToken: browsingToken
+                )
+            } else {
+                browsingState = state
+                await record(.unknownAnnouncement)
+            }
+        case .terminalFailure:
+            state.rejectedServiceNames.insert(job.serviceKey)
+            state.retryableDirectLoopbackServiceKeys.remove(job.serviceKey)
+            browsingState = state
+            if !isDirectLoopback {
+                await record(.unknownAnnouncement)
+            }
+        }
+    }
+'''),
+])
+
 patch = ''.join(''.join(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
     fromfile='a/' + path, tofile='b/' + path)) for path, (old, new) in changes.items())
 destination = root / 'Patches/devicehub-media-diagnostics.patch'

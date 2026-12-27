@@ -138,7 +138,7 @@ struct GlideHome: View {
                         problem = "Skydive couldn’t verify your pairing. Open Settings, then Phone control to pair again."
                     case .developerModeDisabled: problem = "Turn on Developer Mode in Settings under Privacy & Security."
                     case .deviceLocked: problem = "Unlock this iPhone and try again."
-                    default: problem = "Skydive couldn’t reach this iPhone. Check Wi-Fi and tap Start to retry."
+                    default: problem = "Skydive couldn’t reach this iPhone. Check your local VPN (e.g. Clash Mi / LocalDevVPN) or Wi-Fi and tap Start to retry."
                     }
                 }
             }
