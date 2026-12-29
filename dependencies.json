@@ -10,7 +10,7 @@
     },
     "probePatch": {
       "path": "Patches/devicehub-media-diagnostics.patch",
-      "sha256": "c8a42779fb142935767a91afe51e988654b75efaeb7de0d26929b851aec501b4",
+      "sha256": "7945045e61f700d38cc8d5facd6b7799690607b46cc29c9c2324a679fd4aa94a",
       "files": {
         "Packages/DeviceHubKit/Sources/DeviceHubMedia/DeviceHubMedia.swift": {
           "before": "af3f4f88be05ee72d52458fc3462a8b25dfd83205248576695743bc23dcf3ccc",
@@ -26,15 +26,15 @@
         },
         "Rust/DeviceHubFFI/include/device_hub_ffi.h": {
           "before": "52a2f0704ac2dcc60cf7b28e451fa7cfd19d9ba15ee00665a8d184c9647d810d",
-          "after": "8a4ae2740996417cc0f897d43f3ef60fc20159f6d96f0781885c0f600d25a238"
+          "after": "8233fbedf45d75420282bd67098ea06aed906d992d66095c69dff9b4efa23f0c"
         },
         "Rust/DeviceHubFFI/src/abi.rs": {
           "before": "8dceca62d18e3357bd60187a497d78bc0043b630bf4ffa1c04e2b53de4dbc23c",
-          "after": "67332a96993230e0cb1dc61d5ff0955be39d874bb2a1aab5638c09c563321c80"
+          "after": "4ddfce1cb7cae9758bad2039ceb599e61e3436c7a1ca5073de7f5908bb71f2c4"
         },
         "Rust/DeviceHubFFI/src/model.rs": {
           "before": "abe4f4652f5cea9c59d5f6fba22896bf7f70a180ede0fbfcde4476a2a1f0e9b7",
-          "after": "24db62e53b09aba9b66ad986264d7ef2d8f3c5b69c62dc9e2c93e0bb191e275d"
+          "after": "b51300c0fb0550cd07ce5bbdd4384bee98bfdb6523dcd4d1c58d8f95772ddb1c"
         },
         "Rust/DeviceHubFFI/src/session.rs": {
           "before": "47cd88ca001cff8a38e2a5903a05d75cab0b1c42e8eb694ccde042f2b0715034",
@@ -42,7 +42,7 @@
         },
         "Rust/DeviceHubFFI/src/protocol.rs": {
           "before": "5ab0378f73996a9dfccdb02cc7505fa121aba6f64ac35e847fe63801c844e46a",
-          "after": "ec579b16199762fd4c04d0204f4c8e730080780ce0802109f095bb9d1292ccae"
+          "after": "967acda3b6781164ccaabd4b583ff7416bf53eeb6b195b358217e33dddd359b6"
         },
         "Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift": {
           "before": "c987f9febd80ce1a7e344fd2632323be609ddc6332e1497dcc9b47393eea11c1",
@@ -95,6 +95,18 @@
         "Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift": {
           "before": "d0843fbfb9b728bfe6b3e0405662dafffbb91e37bf77fc2c9e6b2ebaf66b1cca",
           "after": "284cdad19677124ae6c4e9f19c43c46c25a481a61e9d50371a942cc59efce5c6"
+        },
+        "Packages/DeviceHubKit/Sources/DeviceHubCore/RemoteCommands.swift": {
+          "before": "234051dc5e6c0a26b1b47cc69332f16970ebf5e8d17d874176a4dd27a74a70c0",
+          "after": "414fc91fb5fc0d38aa11c150ff5a8865e22b4a294531105f83e8b550c3d3366e"
+        },
+        "Sources/DeviceHubLive/DeviceHubNativeCommandEncoder.swift": {
+          "before": "fa6508ccc1db490dbee338d5c9fa4010ce92aa712faa28dddf98d258dff2d7db",
+          "after": "f61e3888452cf0ef987d19be74541b912ea0ac6b1805aa2e39f563892f84dc4f"
+        },
+        "Sources/DeviceHubLive/DeviceHubNativeCommandSender.swift": {
+          "before": "84ebd35c04723898125226009d8b3b9c68785e44ec4249962d4b7834d647c6af",
+          "after": "aa6659179cf98dfa4181a1920f96aa768c5d03c6b817237094f08585fe6f31db"
         }
       }
     }

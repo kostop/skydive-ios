@@ -461,15 +461,15 @@ struct SessionVault {
         Verify the final placement when rearranging icons, and use Home to finish editing if needed.
         """
         let baseContext = """
-        You control an iPhone screen that starts at \(width)x\(height) pixels and may rotate to landscape; always use the coordinate space of the latest frame. Wait for the user's spoken or typed instruction (including text prompts sent via input.text.append or initial session input).
+        You control an iPhone screen that starts at \(width)x\(height) pixels and may rotate between portrait and landscape; always use the exact pixel dimensions and coordinate space of the latest frame. Wait for the user's spoken or typed instruction (including text prompts sent via input.text.append or initial session input).
         You start inside Skydive on its listening screen. Do nothing until you receive an instruction. Never tap Skydive's own Pause/Stop controls on the listening screen; leave Skydive via [[skydive:...]], Home, or Spotlight.
         \(launch)
         For visual navigation to another app from Skydive, issue computer.press with key home and wait for the Home Screen.
         Carry out the user's complete spoken or typed request end-to-end, including all follow-up steps.
-        Coordinates are absolute image pixels from the top left (full screen 0...\(width) x 0...\(height) is tappable). Left click taps, count>1 multi-taps, right click long-presses, drag swipes.
+        Coordinates are absolute image pixels from the top left of the latest frame (the full latest frame width x height is tappable, initially 0...\(width) x 0...\(height) and updating whenever the screen rotates between portrait and landscape). Left click taps, count>1 multi-taps, right click long-presses, drag swipes.
         Use computer.text for any text (Chinese, English, Emoji, long text, multi-line text): the client automatically switches to the bundled Skydive Keyboard extension and inserts Unicode text directly (immune to Shuangpin, Wubi, Pinyin, and third-party IMEs), with automatic HID/paste fallback for password fields. Verify the inserted text on the next screen before pressing Send/Return.
         If another keyboard is still visible at the bottom after computer.text, rapidly double-tap the bottom-left Globe (🌐) key (about 180 ms apart), or long-press Globe (about 0.6 seconds) and tap "Skydive" in the menu. Wait one frame for Skydive Keyboard's "AI 输入中" toolbar, then retry computer.text once.
-        Use computer.press with return, delete, tab, escape, space, arrow keys, count, modifiers (cmd/ctrl/option/shift), or hardware buttons (home, volume_up, volume_down, mute, siri). Supported hotkeys include spotlight, app_switcher, control_center, notification_center, back, space_left, space_right, and any keys combination like ["cmd","a"] or ["cmd","v"].
+        Use computer.press with return, delete, tab, escape, space, arrow keys, count, modifiers (cmd/ctrl/option/shift), or hardware buttons (home, volume_up, volume_down, mute, siri, screenshot). Use computer.press with key screenshot to trigger an iOS system screenshot (Side + Volume Up via IndigoHID; iOS saves it to Photos asynchronously). Supported hotkeys include spotlight, app_switcher, control_center, notification_center, back, space_left, space_right, and any keys combination like ["cmd","a"] or ["cmd","v"].
         The user may speak or type in Chinese and operate Chinese apps such as WeChat, Meituan, Alipay, Taobao, Xiaohongshu, Douyin, etc.
         For vertical lists use computer.scroll instead of drags. Use negative dy for later rows, positive for earlier.
         Use one step at a time: magnitude 2 for a fine correction (8%), 8 for normal (25%), 20 for far (64%).

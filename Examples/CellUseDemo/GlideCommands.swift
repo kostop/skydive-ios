@@ -50,6 +50,7 @@ struct GlideCursor {
         case "volume_down", "volumedown": return .volumeDown
         case "mute": return .mute
         case "siri": return .siri
+        case "screenshot", "system_screenshot": return .screenshot
         default: return nil
         }
     }

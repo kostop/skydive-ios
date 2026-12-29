@@ -15,7 +15,7 @@ public struct PhoneKeyModifiers: OptionSet, Codable, Sendable, Hashable {
 }
 
 public enum PhoneButton: String, Codable, Sendable, Equatable {
-    case home, volumeUp, volumeDown, mute, siri
+    case home, volumeUp, volumeDown, mute, siri, screenshot
 }
 
 public enum PhoneAction: Codable, Sendable, Equatable {

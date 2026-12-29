@@ -1221,7 +1221,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private func setScreenGeometry(_ geometry: GlideScreenGeometry) {
         screenGeometry = geometry
         let pixels = geometry.displayedPixels
-        cursor = GlideCursor(width:720,height:2 * Int((360 * Double(pixels.height) / Double(pixels.width)).rounded()))
+        let canvas = ScreenFrameSizing.streamCanvas(pixelWidth: pixels.width, pixelHeight: pixels.height)
+        cursor = GlideCursor(width: canvas.width, height: canvas.height)
     }
 
     private func isFresh(_ frame: RemoteDisplayFrame) -> Bool {

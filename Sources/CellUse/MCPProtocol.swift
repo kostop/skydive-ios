@@ -274,7 +274,7 @@ public enum MCPRouter {
     public static let serverInstructions = """
     You are connected to Skydive running directly on an iPhone (iOS 27).
     Use skydive_send_prompt(prompt=...) to send high-level Chinese or English instructions directly to Skydive's live vision/control agent, which autonomously taps, scrolls, launches apps, and types Unicode text via the bundled SkydiveKeyboard extension.
-    Use skydive_status(), skydive_get_replies(), and skydive_screenshot() to inspect state and verify results, and skydive_start_session() / skydive_stop_session() / skydive_pause() / skydive_resume() to manage the live session.
+    Use skydive_status(), skydive_get_replies(), and skydive_screenshot() to inspect state and verify results, skydive_system_screenshot() to trigger an iOS native screenshot (Side + Volume Up via IndigoHID), and skydive_start_session() / skydive_stop_session() / skydive_pause() / skydive_resume() to manage the live session.
     """
 
     public static func toolDefinitions() -> [[String: Any]] {
@@ -320,7 +320,7 @@ public enum MCPRouter {
                         ],
                         "include_screenshot": [
                             "type": "boolean",
-                            "description": "Include the latest portrait JPEG screenshot in the tool result for visual verification. Default false.",
+                            "description": "Include the latest JPEG screenshot (portrait or landscape) in the tool result for visual verification. Default false.",
                             "default": false,
                         ],
                     ],
@@ -447,15 +447,23 @@ public enum MCPRouter {
                 ],
             ],
             [
+                "name": "skydive_system_screenshot",
+                "description": "Queue an iOS system screenshot hardware button combo (Side + Volume Up) via IndigoHID. Returns once the command is accepted; iOS saves the screenshot to Photos asynchronously.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [String: Any](),
+                    "additionalProperties": false,
+                ],
+            ],
+            [
                 "name": "skydive_screenshot",
-                "description": "Capture and return the latest iPhone screen frame as a portrait JPEG image.",
+                "description": "Capture and return the latest iPhone screen frame as a JPEG image (portrait or landscape, matching current orientation).",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "max_width": [
                             "type": "integer",
-                            "description": "Maximum output width in pixels (360..1260). Default 720.",
-                            "default": 720,
+                            "description": "Optional maximum output width in pixels (360..1920). When omitted, scales the shorter edge to at most 720 px (e.g., 720x1565 portrait, 1565x720 landscape).",
                         ],
                         "quality": [
                             "type": "number",
@@ -613,7 +621,25 @@ public enum MCPRouter {
                     extraHeaders: ["Mcp-Session-Id": sessionID]
                 ))
             }
-            let argsObject = params["arguments"] as? [String: Any] ?? [:]
+            let argsObject: [String: Any]
+            if let rawArguments = params["arguments"] {
+                guard let dict = rawArguments as? [String: Any] else {
+                    return .immediate(MCPHTTPResponse.json(
+                        jsonRPCError(id: responseID.jsonValue, code: -32602, message: "Invalid params: 'arguments' must be a JSON object."),
+                        extraHeaders: ["Mcp-Session-Id": sessionID]
+                    ))
+                }
+                argsObject = dict
+            } else {
+                argsObject = [:]
+            }
+            if name == "skydive_system_screenshot", !argsObject.isEmpty {
+                let unexpected = argsObject.keys.sorted().joined(separator: ", ")
+                return .immediate(MCPHTTPResponse.json(
+                    jsonRPCError(id: responseID.jsonValue, code: -32602, message: "Invalid params: skydive_system_screenshot does not accept arguments (\(unexpected))."),
+                    extraHeaders: ["Mcp-Session-Id": sessionID]
+                ))
+            }
             let argsData = (try? JSONSerialization.data(withJSONObject: argsObject)) ?? Data("{}".utf8)
             return .toolCall(id: responseID, name: name, arguments: MCPArguments(rawJSON: argsData))
 

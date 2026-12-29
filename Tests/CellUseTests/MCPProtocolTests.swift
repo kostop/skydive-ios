@@ -143,6 +143,11 @@ import Testing
     #expect(names.contains("skydive_start_session"))
     #expect(names.contains("skydive_stop_session"))
     #expect(names.contains("skydive_screenshot"))
+    let systemScreenshot = try #require(tools.first { $0["name"] as? String == "skydive_system_screenshot" })
+    let systemSchema = try #require(systemScreenshot["inputSchema"] as? [String: Any])
+    #expect(systemSchema["type"] as? String == "object")
+    #expect((systemSchema["properties"] as? [String: Any])?.isEmpty == true)
+    #expect(systemSchema["additionalProperties"] as? Bool == false)
     for name in ["skydive_start_session", "skydive_send_prompt"] {
         let tool = try #require(tools.first { $0["name"] as? String == name })
         let schema = try #require(tool["inputSchema"] as? [String: Any])
@@ -176,4 +181,49 @@ import Testing
     #expect(content[0]["text"] as? String == "ran skydive_send_prompt: 打开微信")
     #expect(content[1]["type"] as? String == "image")
     #expect(content[1]["mimeType"] as? String == "image/jpeg")
+}
+
+@Test func systemScreenshotRoutesWithoutOrEmptyArgumentsAndRejectsInvalidArguments() async throws {
+    for body in [
+        #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skydive_system_screenshot"}}"#,
+        #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skydive_system_screenshot","arguments":{}}}"#,
+    ] {
+        let response = await MCPRouter.handleHTTP(
+            MCPHTTPRequest(method: "POST", path: "/mcp", headers: [:], body: Data(body.utf8)),
+            expectedToken: "",
+            requireAuth: false,
+            sessionID: "screenshot-test",
+            callTool: { name, _ in
+                .text(name == "skydive_system_screenshot" ? "No active input-ready Skydive session." : "Unexpected tool.", isError: true)
+            }
+        )
+        #expect(response.status == 200)
+        let json = try #require(try JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+        let result = try #require(json["result"] as? [String: Any])
+        let content = try #require(result["content"] as? [[String: Any]])
+        #expect(result["isError"] as? Bool == true)
+        #expect(content.first?["text"] as? String == "No active input-ready Skydive session.")
+    }
+
+    for invalidBody in [
+        #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"skydive_system_screenshot","arguments":{"max_width":720}}}"#,
+        #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"skydive_system_screenshot","arguments":"bad"}}"#,
+        #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"skydive_system_screenshot","arguments":["bad"]}}"#,
+        #"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"skydive_system_screenshot","arguments":null}}"#,
+    ] {
+        let response = await MCPRouter.handleHTTP(
+            MCPHTTPRequest(method: "POST", path: "/mcp", headers: [:], body: Data(invalidBody.utf8)),
+            expectedToken: "",
+            requireAuth: false,
+            sessionID: "screenshot-test",
+            callTool: { _, _ in
+                Issue.record("Invalid skydive_system_screenshot arguments must be rejected before tool dispatch")
+                return .text("should not run", isError: true)
+            }
+        )
+        #expect(response.status == 200)
+        let json = try #require(try JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+        let error = try #require(json["error"] as? [String: Any])
+        #expect(error["code"] as? Int == -32602)
+    }
 }

@@ -413,6 +413,7 @@ public final class CellUseRuntime {
             case .volumeDown: .volumeDown
             case .mute: .mute
             case .siri: .siri
+            case .screenshot: .screenshot
             }
             return .buttonTap(deviceButton)
         case let .insertText(text):

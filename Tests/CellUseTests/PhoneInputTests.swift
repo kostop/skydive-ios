@@ -54,6 +54,15 @@ import Testing
     #expect(keyEvents == [.modifiedCharacter("a", .command)])
 }
 
+@Test @MainActor func systemScreenshotDeliversOneHardwareButtonEvent() async throws {
+    let action = PhoneAction.button(.screenshot)
+    let decoded = try JSONDecoder().decode(PhoneAction.self, from: JSONEncoder().encode(action))
+    var events: [PhoneInputEvent] = []
+    try await PhoneInputDelivery.deliver(decoded, contextIsValid: { true }, send: { events.append($0) },
+        sleep: { _ in Issue.record("The native screenshot command owns the hold timing") })
+    #expect(events == [.button(.screenshot)])
+}
+
 @Test @MainActor func changedContextStopsRepeatedInputWithoutReplayingPrefix() async {
     var events: [PhoneInputEvent] = []
     do {

@@ -551,6 +551,8 @@ final class SkydiveMCPServer {
             return handleGetReplies(args: args)
         case "skydive_screenshot":
             return handleScreenshot(args: args)
+        case "skydive_system_screenshot":
+            return await handleSystemScreenshot()
         case "skydive_send_prompt":
             return await handleSendPrompt(args: args)
         default:
@@ -709,12 +711,12 @@ final class SkydiveMCPServer {
 
     private func handleScreenshot(args: MCPArguments) -> MCPToolResult {
         guard let model else { return .text("Skydive not ready.", isError: true) }
-        let maxWidth = max(360, min(args.int("max_width") ?? 720, 1260))
+        let explicitMaxWidth = args.int("max_width").map { max(360, min($0, 1920)) }
         let quality = max(0.3, min(args.double("quality") ?? 0.75, 0.95))
         guard let frame = model.latestFrame else {
             return .text("No live screen frame available. Call skydive_start_session first (or start a session in Skydive).", isError: true)
         }
-        guard let encoded = encodeJPEG(frame.image, maxWidth: maxWidth, quality: quality) else {
+        guard let encoded = encodeJPEG(frame.image, maxWidth: explicitMaxWidth, quality: quality) else {
             return .text("Failed to encode screenshot JPEG.", isError: true)
         }
         let ageMs = Int(max(0, -frame.metadata.receivedAt.timeIntervalSinceNow) * 1000)
@@ -722,6 +724,23 @@ final class SkydiveMCPServer {
             .text("Screenshot \(encoded.width)x\(encoded.height) JPEG (frame age \(ageMs) ms)."),
             .image(base64: encoded.base64, mimeType: "image/jpeg"),
         ])
+    }
+
+    private func handleSystemScreenshot() async -> MCPToolResult {
+        guard let model, let live else { return .text("Skydive not ready.", isError: true) }
+        if live.paused {
+            return .text("Skydive session is paused. Call skydive_resume before taking a system screenshot.", isError: true)
+        }
+        guard live.active, live.streaming, live.sessionReady, model.inputReady, let device = model.session else {
+            return .text("No active input-ready Skydive session. Call skydive_start_session first.", isError: true)
+        }
+        live.noteUserActivity(source: "mcp")
+        do {
+            try await device.command(.buttonTap(.screenshot))
+            return .text("iOS system screenshot command queued via IndigoHID (Side + Volume Up). iOS saves the screenshot to Photos asynchronously; check Photos or call skydive_screenshot to verify.")
+        } catch {
+            return .text("Could not deliver the iOS system screenshot command.", isError: true)
+        }
     }
 
     private func handleSendPrompt(args: MCPArguments) async -> MCPToolResult {
@@ -839,7 +858,7 @@ final class SkydiveMCPServer {
         ]
         var content: [MCPContent] = [.text(encodeJSONString(summary))]
         if sameSession, includeScreenshot, let frame = model.latestFrame,
-           let encoded = encodeJPEG(frame.image, maxWidth: 720, quality: 0.72) {
+           let encoded = encodeJPEG(frame.image, maxWidth: nil, quality: 0.72) {
             content.append(.image(base64: encoded.base64, mimeType: "image/jpeg"))
         }
         return MCPToolResult(content: content, isError: false)
@@ -939,17 +958,16 @@ final class SkydiveMCPServer {
         return text
     }
 
-    private func encodeJPEG(_ image: CGImage, maxWidth: Int, quality: Double) -> (base64: String, width: Int, height: Int)? {
+    private func encodeJPEG(_ image: CGImage, maxWidth: Int?, quality: Double) -> (base64: String, width: Int, height: Int)? {
         let srcW = image.width
         let srcH = image.height
-        guard srcW > 0, srcH > 0 else { return nil }
+        guard let target = ScreenFrameSizing.screenshot(pixelWidth: srcW, pixelHeight: srcH, explicitMaxWidth: maxWidth) else {
+            return nil
+        }
         let targetImage: CGImage
-        let outW: Int
-        let outH: Int
-        if srcW > maxWidth {
-            let scale = Double(maxWidth) / Double(srcW)
-            outW = maxWidth
-            outH = max(1, Int((Double(srcH) * scale).rounded()))
+        let outW = target.width
+        let outH = target.height
+        if outW != srcW || outH != srcH {
             guard let ctx = CGContext(
                 data: nil,
                 width: outW,
@@ -964,8 +982,6 @@ final class SkydiveMCPServer {
             guard let scaled = ctx.makeImage() else { return nil }
             targetImage = scaled
         } else {
-            outW = srcW
-            outH = srcH
             targetImage = image
         }
         let data = NSMutableData()
