@@ -548,7 +548,7 @@ public enum MCPRouter {
             ],
             [
                 "name": "skydive_system_screenshot",
-                "description": "Queue an iOS system screenshot hardware button combo (Side + Volume Up) via IndigoHID. Works in both OpenAI live mode and WDA-free direct control mode. Returns once the command is accepted; iOS saves the screenshot to Photos asynchronously.",
+                "description": "Save a fresh frame from an active live or direct control session to Photos as a PNG. Requires add-only Photos permission. Returns after Photos confirms the write; does not trigger the iOS screenshot preview.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [String: Any](),
@@ -753,14 +753,14 @@ public enum MCPRouter {
             ],
             [
                 "name": "skydive_press_button",
-                "description": "Directly press an iOS hardware button or system navigation gesture via IndigoHID without OpenAI.",
+                "description": "Press an iOS hardware button, request a system screenshot or perform a navigation gesture without OpenAI.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "button": [
                             "type": "string",
                             "enum": ["home", "volume_up", "volume_down", "mute", "siri", "screenshot", "spotlight", "app_switcher", "control_center", "notification_center", "back"],
-                            "description": "Hardware button ('home', 'volume_up', 'volume_down', 'mute', 'siri', 'screenshot') or system gesture ('spotlight', 'app_switcher', 'control_center', 'notification_center', 'back').",
+                            "description": "Hardware button ('home', 'volume_up', 'volume_down', 'mute', 'siri'), 'screenshot' (save the current frame to Photos) or system gesture ('spotlight', 'app_switcher', 'control_center', 'notification_center', 'back').",
                         ],
                         "auto_connect": ["type": "boolean", "description": "Automatically connect direct control if needed. Default true.", "default": true],
                         "include_screenshot": ["type": "boolean", "description": "Include a post-button JPEG screenshot. Default false.", "default": false],

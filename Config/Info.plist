@@ -12,6 +12,7 @@
   <key>UIBackgroundModes</key><array><string>audio</string><string>processing</string></array>
   <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>$(PRODUCT_BUNDLE_IDENTIFIER).probe.*</string></array>
   <key>NSMicrophoneUsageDescription</key><string>Share your voice with OpenAI during a live session.</string>
+  <key>NSPhotoLibraryAddUsageDescription</key><string>Save a requested screen image to Photos. Skydive does not need to read your library.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Skydive uses the local network to find and pair with this iPhone so you can control it by voice.</string>
   <key>NSBonjourServices</key><array>
     <string>_remotepairing-pairable-host._tcp</string>

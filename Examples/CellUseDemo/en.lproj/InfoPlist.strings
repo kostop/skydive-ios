@@ -1,3 +1,4 @@
 "CFBundleDisplayName" = "Skydive";
 "NSMicrophoneUsageDescription" = "Share your voice with OpenAI during a live session.";
+"NSPhotoLibraryAddUsageDescription" = "Save a requested screen image to Photos. Skydive does not need to read your library.";
 "NSLocalNetworkUsageDescription" = "Skydive uses the local network to find and pair with this iPhone so you can control it by voice.";

@@ -10,6 +10,7 @@ import DeviceHubTransport
 import Foundation
 import Observation
 import PhoneProbeCore
+import Photos
 import CellUse
 import UIKit
 import UserNotifications
@@ -382,6 +383,31 @@ final class ProbeModel {
         await configureClient()
     }
 
+    /// Save the requested frame, never a replacement captured after the permission prompt.
+    func saveScreenshotToPhotos(contextIsValid: () -> Bool) async throws {
+        guard let frame = latestFrame, (0...1.5).contains(-frame.metadata.receivedAt.timeIntervalSinceNow),
+              inputReady, !closing, contextIsValid() else {
+            throw GlideError("No fresh screen frame is available. Check the active phone control session.")
+        }
+        var access = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if access == .notDetermined {
+            guard UIApplication.shared.applicationState == .active else {
+                throw GlideError("Open Skydive on the iPhone to authorize adding images to Photos.")
+            }
+            access = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        }
+        guard access == .authorized else { throw GlideError("Permission to add images to Photos was not granted.") }
+        try Task.checkCancellation()
+        guard inputReady, !closing, contextIsValid() else { throw GlideError("Phone control changed. Image not saved.") }
+        guard let png = UIImage(cgImage: frame.image).pngData() else {
+            throw GlideError("Could not encode the screen image.")
+        }
+        try Task.checkCancellation()
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCreationRequest.forAsset().addResource(with: .photo, data: png, options: nil)
+        }
+    }
+
     /// Only report stages, never pairing material or the name of a discovered device.
     var localControlStage: String {
         if closing { return "closing" }
@@ -403,7 +429,10 @@ final class ProbeModel {
             if routeSnapshot.events.last?.code == "invalid_tunnel_address" {
                 return "The control address is not routed through the local VPN. Check its loopback route."
             }
-            return "No reachable paired phone. On cellular, use Start without Wi-Fi on this iPhone."
+            if let event = routeSnapshot.events.last, let code = event.code, let stage = event.stage {
+                return "No reachable paired phone. Local verification failed: \(code) at \(stage)."
+            }
+            return "No reachable paired phone. Check the local VPN and saved pairing in Phone control."
         default:
             return "Phone control did not deliver a fresh screen and ready input. Check Phone control on this iPhone."
         }

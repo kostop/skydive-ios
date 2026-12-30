@@ -175,13 +175,11 @@ Return to Skydive and tap **Done** when the screen and touch checks finish. Futu
 </details>
 
 <details>
-<summary><strong>Start away from Wi-Fi / 无 Wi-Fi 启动</strong></summary>
+<summary><strong>Cellular connections / 蜂窝网络</strong></summary>
 
-After pairing and signing in, choose **Start without Wi-Fi** on the home screen. This prepares local capture and touch before starting a call. If your phone only has cellular data and iOS will not open a new control connection, briefly turn off cellular data in Control Center, then return to Skydive. Keep your local VPN running. If the network is ambiguous, tap **Connect locally now**. An alternative is Airplane Mode, which interrupts calls; do not use it when you need to stay reachable. VPNs that suspend their loopback when offline may not work.
+After pairing, keep the loopback VPN and cellular data enabled and use **Start session** as usual. The local control connection uses the VPN; the live session still needs internet access. Check the VPN's local route and saved pairing if verification fails. This does not expose the MCP listener over cellular.
 
-Once the screen is connected, restore cellular service yourself and wait for 4G/5G. Choose **Start session** to confirm sharing, or **Use local MCP control only** for connected clients without an OpenAI call. This does not make the LAN address reachable over cellular. Cancel, leaving the app or waiting two minutes ends preparation. Always restore your mobile connection, even on failure.
-
-已有配对且已登录时，首页点「无 Wi-Fi 启动」。保持 Clash Mi 等本地回环运行，暂时关闭蜂窝数据，收起控制中心；若网络识别不准，点「立即连接本机」。显示「屏幕已连接」后恢复蜂窝数据，等 4G/5G 恢复，再选择开始会话或仅本地直控。离线时回环中断的 VPN 可能不适用。取消或失败后也需手动恢复网络。
+完成配对后，保持本地回环 VPN 和蜂窝数据开启，直接点「开始会话」。本机控制通过 VPN 回环连接，实时会话仍需要联网。若配对验证失败，请检查 VPN 的本地回环路由和已保存的配对。这不会把 MCP 监听端口开放到蜂窝网络。
 
 </details>
 

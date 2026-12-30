@@ -1559,6 +1559,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         tapped = true; tapPoint = CGPoint(x:x,y:y); requiresOutsideApp = true
                     case let .longPress(x,y,_):
                         tapped = true; tapPoint = CGPoint(x:x,y:y); requiresOutsideApp = true
+                    case .button(.screenshot):
+                        requiresOutsideApp = false
                     case .button:
                         navigated = true; requiresOutsideApp = false
                     case .swipe:
@@ -1590,6 +1592,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         model.latestFrame.map(self.valid) == true
                     },send:{ event in
                         try await self.deliver(event,geometry:geometry,to:device)
+                    },saveScreenshot:{
+                        try await model.saveScreenshotToPhotos {
+                            self.transition == current && self.streaming && !self.paused && model.session?.id == device.id
+                        }
                     },sleep:{ delay in try await Task.sleep(for:.seconds(delay * pace)) })
                     try Task.checkCancellation()
                     inputs += 1; lastAction = Date()

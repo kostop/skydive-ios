@@ -22,6 +22,7 @@ public enum PhoneInputEvent: Sendable, Equatable {
         settleVertical: Bool = false,
         contextIsValid: @MainActor () -> Bool,
         send: @MainActor (PhoneInputEvent) async throws -> Void,
+        saveScreenshot: (@MainActor () async throws -> Void)? = nil,
         sleep: @MainActor (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
     ) async throws {
         // Validate the entire text/gesture before the first side effect.
@@ -29,6 +30,14 @@ public enum PhoneInputEvent: Sendable, Equatable {
         func check() throws {
             try Task.checkCancellation()
             guard contextIsValid() else { throw Failure.contextChanged }
+        }
+        // A Photos transaction is not HID input. Do not send release-all or
+        // reclassify a committed write as failed if the session changes later.
+        if action == .button(.screenshot) {
+            try check()
+            guard let saveScreenshot else { throw Failure.invalidAction }
+            try await saveScreenshot()
+            return
         }
         do {
             try check()

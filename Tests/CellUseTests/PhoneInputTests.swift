@@ -54,13 +54,33 @@ import Testing
     #expect(keyEvents == [.modifiedCharacter("a", .command)])
 }
 
-@Test @MainActor func systemScreenshotDeliversOneHardwareButtonEvent() async throws {
+@Test @MainActor func systemScreenshotCommitsOnceWithoutHIDOrPostCommitRetry() async throws {
     let action = PhoneAction.button(.screenshot)
     let decoded = try JSONDecoder().decode(PhoneAction.self, from: JSONEncoder().encode(action))
-    var events: [PhoneInputEvent] = []
-    try await PhoneInputDelivery.deliver(decoded, contextIsValid: { true }, send: { events.append($0) },
-        sleep: { _ in Issue.record("The native screenshot command owns the hold timing") })
-    #expect(events == [.button(.screenshot)])
+    var saves = 0
+    try await PhoneInputDelivery.deliver(decoded, contextIsValid: { saves == 0 },
+        send: { _ in Issue.record("Saving must not inject input") }, saveScreenshot: { saves += 1 })
+    #expect(saves == 1)
+}
+
+@Test @MainActor func screenshotDenialAndStaleSessionDoNotReportSuccessOrInjectInput() async {
+    enum Denied: Error { case photos }
+    var saves = 0
+    for valid in [false, true] {
+        do {
+            try await PhoneInputDelivery.deliver(.button(.screenshot), contextIsValid: { valid },
+                send: { _ in Issue.record("Unexpected input") }, saveScreenshot: {
+                    saves += 1
+                    throw Denied.photos
+                })
+            Issue.record("Save must fail")
+        } catch Denied.photos {
+            #expect(valid)
+        } catch PhoneInputDelivery.Failure.contextChanged {
+            #expect(!valid)
+        } catch { Issue.record("Unexpected save error") }
+    }
+    #expect(saves == 1)
 }
 
 @Test @MainActor func changedContextStopsRepeatedInputWithoutReplayingPrefix() async {

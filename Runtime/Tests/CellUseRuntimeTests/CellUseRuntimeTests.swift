@@ -57,6 +57,16 @@ private func configuration() -> PhoneActionRunner.Configuration {
     await owned.disconnect(); await native.disconnect()
 }
 
+@Test @MainActor func rawScreenshotNeverInjectsKeyboardOrPowerEvents() async throws {
+    let commands = Commands()
+    let owned = session(commands)
+    await #expect(throws: PhoneInputDelivery.Failure.self) {
+        try await CellUseRuntime.deliver(.button(.screenshot), width: 100, height: 200, to: owned)
+    }
+    #expect(await commands.values.isEmpty)
+    await owned.disconnect()
+}
+
 private actor DelayedAgent: PhoneAgent {
     private var continuation: CheckedContinuation<Void, Never>?
     var requested = false

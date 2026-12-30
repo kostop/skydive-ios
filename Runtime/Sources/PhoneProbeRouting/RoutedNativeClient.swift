@@ -49,12 +49,12 @@ public enum RoutedNativeClient {
 
     /// Change only the destination. Keep Bonjour identity, authentication tags,
     /// keys, target, and generation intact. Never fall back to unauthenticated I/O.
-    static func request(_ request: NativeRemoteSessionRequest, route: ConnectionRoute)
+    static func request(_ request: NativeRemoteSessionRequest, route: ConnectionRoute, interfaceIndex: UInt32)
         throws(NativeSessionFailure) -> NativeRemoteSessionRequest {
         guard route.mode != .direct else { return request }
         do {
             let endpoint = try NativeResolvedEndpoint(family: .ipv4, address: Data(route.peerBytes),
-                scopeID: 0, port: route.port(advertised: request.service.endpoint.port))
+                scopeID: interfaceIndex, port: route.port(advertised: request.service.endpoint.port))
             let service = try NativeRemoteService(endpoint: endpoint,
                 identifier: request.service.identifier, authTags: request.service.authTags)
             return NativeRemoteSessionRequest(generation: request.generation,
@@ -66,15 +66,15 @@ public enum RoutedNativeClient {
 
     public static func wrap(_ native: NativeSessionClient, route: ConnectionRoute,
         diagnostics: RouteDiagnostics,
-        check: @escaping @Sendable (ConnectionRoute) -> VPNRouteStatus = VPNRouteCheck.status
+        check: @escaping @Sendable (ConnectionRoute) -> VPNRouteCheck.Selection = VPNRouteCheck.selection
     ) -> NativeSessionClient {
         NativeSessionClient(capabilities: native.capabilities,
             makePairingSession: { (request) async throws(NativeSessionFailure) in
                 try await native.makePairingSession(request)
             },
             makeRemoteSession: { (original) async throws(NativeSessionFailure) in
-                try await validateRoute(route, diagnostics: diagnostics, check: check)
-                let routed = try request(original, route: route)
+                let index = try await validateRoute(route, diagnostics: diagnostics, check: check)
+                let routed = try request(original, route: route, interfaceIndex: index)
                 await diagnostics.record("session", "creating")
                 do throws(NativeSessionFailure) {
                     let session = try await native.makeRemoteSession(routed)
@@ -86,8 +86,8 @@ public enum RoutedNativeClient {
                 }
             },
             verifyRemotePairing: { (original) async throws(NativeSessionFailure) in
-                try await validateRoute(route, diagnostics: diagnostics, check: check)
-                let routed = try request(original, route: route)
+                let index = try await validateRoute(route, diagnostics: diagnostics, check: check)
+                let routed = try request(original, route: route, interfaceIndex: index)
                 await diagnostics.record("verify", "started")
                 do throws(NativeSessionFailure) {
                     try await native.verifyRemotePairing(routed)
@@ -100,13 +100,15 @@ public enum RoutedNativeClient {
     }
 
     private static func validateRoute(_ route: ConnectionRoute, diagnostics: RouteDiagnostics,
-        check: @Sendable (ConnectionRoute) -> VPNRouteStatus) async throws(NativeSessionFailure) {
-        let status = check(route)
-        await diagnostics.path(status)
-        guard status == .direct || status == .tunnel else {
+        check: @Sendable (ConnectionRoute) -> VPNRouteCheck.Selection) async throws(NativeSessionFailure) -> UInt32 {
+        let selection = check(route)
+        await diagnostics.path(selection.status)
+        guard route.mode == .direct ? selection.status == .direct :
+                (selection.status == .tunnel && selection.index != 0) else {
             let failure = NativeSessionFailure(code: "invalid_tunnel_address", stage: "native_boundary", retryable: true)
             await diagnostics.record("route", "unavailable", failure: failure)
             throw failure
         }
+        return selection.index
     }
 }

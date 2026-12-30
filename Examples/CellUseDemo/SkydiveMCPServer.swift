@@ -410,29 +410,6 @@ final class SkydiveMCPServer {
     private(set) var detectedLANIP: String?
     private(set) var directControlActive = false
     private(set) var directInputs = 0
-    private(set) var localSetupInProgress = false
-    private(set) var localSetupCancelled = false
-
-    func beginLocalSetup() -> Bool {
-        guard let model, let live, !localSetupInProgress, !startingSession,
-              !promptInFlight, !directControlActive, !directActionInFlight, !live.active,
-              !model.pairing, !model.connecting, !model.closing, !model.testing,
-              model.agentRun == nil, !model.continuedWork.pending, !model.continuedWork.running else { return false }
-        localSetupCancelled = false
-        localSetupInProgress = true
-        return true
-    }
-
-    func finishLocalSetup() {
-        localSetupInProgress = false
-    }
-
-    func usePreparedDirectControl() -> Bool {
-        guard localSetupInProgress, enabled, running, model?.readyToStream == true,
-              live?.active == false else { return false }
-        activateDirectControl()
-        return true
-    }
 
     @ObservationIgnored private let sessionID = UUID().uuidString.lowercased()
     @ObservationIgnored private var transport: MCPHTTPTransport?
@@ -625,22 +602,13 @@ final class SkydiveMCPServer {
     }
 
     private func dispatchTool(name: String, args: MCPArguments) async -> MCPToolResult {
-        if localSetupInProgress {
-            switch name {
-            case "skydive_status", "skydive_get_replies", "skydive_stop_session", "skydive_direct_disconnect":
-                break
-            case "skydive_set_switch" where args.bool("enabled") == false:
-                break
-            default:
-                return .text("Finish or cancel Start without Wi-Fi on the iPhone first.", isError: true)
-            }
-        }
         switch name {
         case "skydive_set_switch":
             return await handleSetSwitch(args: args)
         case "skydive_set_settings":
             return handleSetSettings(args: args)
         case "skydive_status":
+            await model?.refreshRouteDiagnostics()
             return buildStatusResult()
         case "skydive_start_session":
             return await handleStartSession(args: args)
@@ -734,7 +702,12 @@ final class SkydiveMCPServer {
             "lastConnectionError": account.lastConnectionError,
             "lastFailureDetail": live.lastFailureDetail,
             "phoneReady": model.phoneReady,
-            "localSetupInProgress": localSetupInProgress,
+            "localControlRoute": model.routeSnapshot.path.rawValue,
+            "localVerificationAttempts": model.routeSnapshot.verificationAttempts,
+            "localVerificationSuccesses": model.routeSnapshot.verificationSuccesses,
+            "localRouteOutcome": model.routeSnapshot.events.last?.outcome ?? "",
+            "localRouteError": model.routeSnapshot.events.last?.code ?? "",
+            "localRouteStage": model.routeSnapshot.events.last?.stage ?? "",
             "localControlStage": model.localControlStage,
             "inputReady": model.inputReady,
             "backgrounded": model.backgrounded,
@@ -877,22 +850,15 @@ final class SkydiveMCPServer {
         if live.active && live.paused {
             return .text("Skydive session is paused. Call skydive_resume before taking a system screenshot.", isError: true)
         }
+        guard !directActionInFlight, !live.actionInFlight else {
+            return .text("Another action is still running. Wait for it to finish before requesting a screenshot.", isError: true)
+        }
         let liveReady = live.active && live.streaming && live.sessionReady
-        guard (liveReady || directControlActive), model.inputReady, let device = model.session else {
+        guard (liveReady || directControlActive), model.inputReady, model.session != nil else {
             return .text("No active input-ready Skydive session or direct control connection. Call skydive_direct_connect or skydive_start_session first.", isError: true)
         }
-        if live.active {
-            live.noteUserActivity(source: "mcp")
-        } else {
-            noteDirectActivity()
-        }
-        do {
-            try await device.command(.buttonTap(.screenshot))
-            if !live.active { directInputs += 1 }
-            return .text("iOS system screenshot command queued via IndigoHID (Side + Volume Up). iOS saves the screenshot to Photos asynchronously; check Photos or call skydive_screenshot to verify.")
-        } catch {
-            return .text("Could not deliver the iOS system screenshot command.", isError: true)
-        }
+        return await runDirectAction(.button(.screenshot), label: "system_screenshot", details: [:],
+                                     autoConnect: false, waitAfterMs: 0, includeScreenshot: false)
     }
 
     // MARK: - WDA-Free Direct Control (No OpenAI Session Required)
@@ -923,11 +889,6 @@ final class SkydiveMCPServer {
     }
 
     private func stopDirectControl(releasePhone: Bool) async {
-        if releasePhone && localSetupInProgress {
-            // Keep the reservation until the cancelled sheet has released its session.
-            localSetupCancelled = true
-            return
-        }
         directIdleTask?.cancel()
         directIdleTask = nil
         directLauncher.cancelLaunch()
@@ -1100,6 +1061,12 @@ final class SkydiveMCPServer {
                 send: { [weak self] event in
                     guard let self else { throw PhoneInputDelivery.Failure.contextChanged }
                     try await self.deliverDirectEvent(event, geometry: geometry, to: device)
+                },
+                saveScreenshot: {
+                    try await model.saveScreenshotToPhotos {
+                        model.session?.id == device.id && (self.live?.active == true
+                            ? self.live?.paused == false && self.live?.streaming == true : self.directControlActive)
+                    }
                 }
             )
             directInputs += 1
@@ -1110,6 +1077,10 @@ final class SkydiveMCPServer {
             }
             var summary = details
             summary["action"] = label
+            if action == .button(.screenshot) {
+                summary["saved_to_photos"] = true
+                summary["source"] = "session_frame"
+            }
             return directActionResult(summary, model: model, includeScreenshot: includeScreenshot)
         } catch {
             return .text("Direct \(label) failed: \(error.localizedDescription)", isError: true)

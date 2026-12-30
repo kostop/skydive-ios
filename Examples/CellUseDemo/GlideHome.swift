@@ -34,7 +34,6 @@ struct GlideHome: View {
     @State private var login: Task<Void,Never>?
     @State private var settings = false
     @State private var setup = false
-    @State private var cellularSetup = false
     @State private var authorize = false
     @State private var page: ApprovalPage?
     @State private var usingCode = false
@@ -100,7 +99,7 @@ struct GlideHome: View {
 
     private func handleShortcut() {
         guard phase == .active, SkydiveLaunch.shared.consume() else { return }
-        guard !live.active, reconnect == nil, !account.busy, !setup, !cellularSetup, !authorize,
+        guard !live.active, reconnect == nil, !account.busy, !setup, !authorize,
               !share, !inbox.presented, !showingConversations, page == nil else { return }
         if settings {
             settings = false
@@ -116,23 +115,6 @@ struct GlideHome: View {
         else if !canStart { setup = true }
         else if shareConsent { startSession() }
         else { share = true }
-    }
-
-    // The local connection may only be opened while offline. Do not run the normal
-    // reconnect path again after the user has restored cellular data.
-    private func startPreparedSession() -> Bool {
-        guard phase == .active, !live.active, reconnect == nil, !account.busy,
-              let identity = account.sessionIdentity, model.readyToStream else { return false }
-        memory.syncAccount(identity.contextScopeKey)
-        let conversationID = memory.prepareConversation(accountKey:identity.contextScopeKey)
-        let meter = Task { await account.usage() }
-        guard live.start(model,account,meter:meter,tappedAt:ProcessInfo.processInfo.systemUptime,
-                         conversationID:conversationID) else {
-            meter.cancel()
-            return false
-        }
-        problem = ""
-        return true
     }
 
     private func startSession() {
@@ -176,7 +158,7 @@ struct GlideHome: View {
                         problem = String(localized:"Skydive couldn’t verify your pairing. Open Settings, then Phone control to pair again.", bundle: language.bundle(in: .main), locale: language.locale)
                     case .developerModeDisabled: problem = String(localized:"Turn on Developer Mode in Settings under Privacy & Security.", bundle: language.bundle(in: .main), locale: language.locale)
                     case .deviceLocked: problem = String(localized:"Unlock this iPhone and try again.", bundle: language.bundle(in: .main), locale: language.locale)
-                    default: problem = String(localized:"Check the local VPN. On cellular, choose Start without Wi-Fi.", bundle: .skydive, locale: .skydive)
+                    default: problem = String(localized:"Check the local VPN and the saved pairing in Phone control.", bundle: .skydive, locale: .skydive)
                     }
                 }
             }
@@ -323,19 +305,6 @@ struct GlideHome: View {
                 if live.streaming {
                     Label(String(localized:"Sharing screen and microphone with OpenAI", bundle: language.bundle(in: .main), locale: language.locale),systemImage:"dot.radiowaves.left.and.right")
                         .font(.footnote).foregroundStyle(ink.opacity(0.75)).padding(.top,18)
-                } else if !live.active && account.signedIn && canStart && reconnect == nil {
-                    Button {
-                        if mcp.beginLocalSetup() {
-                            problem = ""
-                            cellularSetup = true
-                        } else {
-                            problem = String(localized:"Phone control is busy. Try again in a moment.", bundle: language.bundle(in: .main), locale: language.locale)
-                        }
-                    } label: {
-                        Label(String(localized:"Start without Wi-Fi", bundle: .skydive, locale: .skydive),
-                              systemImage:"antenna.radiowaves.left.and.right")
-                            .font(.subheadline.weight(.medium)).frame(minHeight:44)
-                    }.foregroundStyle(blue)
                 }
                 Color.clear.frame(height:compact ? 12 : 30).accessibilityHidden(true)
             }.padding(.horizontal,24)
@@ -399,10 +368,6 @@ struct GlideHome: View {
             SkydiveSettings(model:model,account:account,live:live,mcp:mcp,memory:memory,language:$language)
                 .environment(\.locale, language.locale)
                 .onDisappear { if !account.signedIn { problem = "" } }
-        }
-        .sheet(isPresented:$cellularSetup) {
-            CellularStart(model:model,mcp:mcp,startLive:startPreparedSession)
-                .interactiveDismissDisabled()
         }
         .sheet(isPresented:$setup) {
             NavigationStack {

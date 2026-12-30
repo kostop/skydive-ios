@@ -44,10 +44,10 @@ private func inertSession() -> NativeSession {
 @Test func routingChangesOnlyDestinationAndPreservesAuthenticatedIdentity() throws {
     let original = try fixture()
     let route = try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1/32")
-    let routed = try RoutedNativeClient.request(original, route: route)
+    let routed = try RoutedNativeClient.request(original, route: route, interfaceIndex: 7)
     #expect(routed.service.endpoint.address == Data([10, 7, 0, 1]))
     #expect(routed.service.endpoint.family == .ipv4)
-    #expect(routed.service.endpoint.scopeID == 0)
+    #expect(routed.service.endpoint.scopeID == 7)
     #expect(routed.service.endpoint.port == 49152)
     #expect(routed.service.identifier == original.service.identifier)
     #expect(routed.service.authTags == original.service.authTags)
@@ -61,10 +61,10 @@ private func inertSession() -> NativeSession {
     #expect(routed.target.peerIdentifier == original.target.peerIdentifier)
     #expect(routed.target.deviceID == original.target.deviceID)
     #expect(routed.target.completion == original.target.completion)
-    let direct = try RoutedNativeClient.request(original, route: ConnectionRoute(mode: .direct, peer: ""))
+    let direct = try RoutedNativeClient.request(original, route: ConnectionRoute(mode: .direct, peer: ""), interfaceIndex: 0)
     #expect(direct.service.endpoint == original.service.endpoint)
     let advertised = try RoutedNativeClient.request(original,
-        route: ConnectionRoute(mode: .vpnAdvertisedPort, peer: "10.7.0.1"))
+        route: ConnectionRoute(mode: .vpnAdvertisedPort, peer: "10.7.0.1"), interfaceIndex: 7)
     #expect(advertised.service.endpoint.port == original.service.endpoint.port)
 }
 
@@ -72,25 +72,45 @@ private func inertSession() -> NativeSession {
     let calls = Calls()
     let diagnostics = RouteDiagnostics(mode: .localVPN)
     let client = RoutedNativeClient.wrap(stub(calls),
-        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"), diagnostics: diagnostics, check: { _ in .tunnel })
+        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"), diagnostics: diagnostics, check: { _ in .init(.tunnel, index: 7) })
     let request = try fixture()
     try await client.verifyRemotePairing(request)
     let session = try await client.makeRemoteSession(request)
     try await session.cancel()
     let captured = await calls.requests
     #expect(captured.count == 2)
+    #expect(captured.allSatisfy { $0.service.endpoint.scopeID == 7 })
     #expect(captured.allSatisfy { $0.service.endpoint.address == Data([10, 7, 0, 1]) && $0.service.endpoint.port == 49152 })
     let snapshot = await diagnostics.snapshot()
     #expect(snapshot.verificationSuccesses == 1)
     #expect(snapshot.verificationAttempts == 1)
 }
 
-@Test(arguments: [VPNRouteStatus.localAddress, .otherInterface, .unavailable])
+@Test func cellularDefaultCanOnlyUseOneVerifiedScopedVPNRoute() {
+    let interfaces: [VPNRouteCheck.Interface] = [
+        .init(name: "pdp_ip0", index: 1, address: 100),
+        .init(name: "utun3", index: 7, address: 200),
+        .init(name: "utun4", index: 8, address: 300),
+        .init(name: "en0", index: 9, address: 400),
+    ]
+    func resolve(_ paths: [UInt32: UInt32], local: Bool = true) -> VPNRouteCheck.Selection {
+        VPNRouteCheck.select(interfaces, localVPN: local) { paths[$0] }
+    }
+    #expect(resolve([0: 100, 7: 200]) == .init(.tunnel, index: 7))
+    #expect(resolve([0: 100, 7: 100]).status == .otherInterface)
+    #expect(resolve([0: 100, 7: 200, 8: 300]).status == .otherInterface)
+    #expect(resolve([0: 100, 7: 200], local: false).status == .otherInterface)
+    #expect(resolve([0: 400, 7: 200]).status == .otherInterface)
+    #expect(resolve([0: 300, 7: 200, 8: 300]) == .init(.tunnel, index: 8))
+    #expect(resolve([:]).status == .unavailable)
+}
+
+@Test(arguments: [VPNRouteStatus.localAddress, .otherInterface, .unavailable, .tunnel, .direct])
 func missingVPNNeverCallsNativeTransport(_ status: VPNRouteStatus) async throws {
     let calls = Calls()
     let diagnostics = RouteDiagnostics(mode: .localVPN)
     let client = RoutedNativeClient.wrap(stub(calls),
-        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"), diagnostics: diagnostics, check: { _ in status })
+        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"), diagnostics: diagnostics, check: { _ in .init(status) })
     let request = try fixture()
     await #expect(throws: NativeSessionFailure.self) { try await client.verifyRemotePairing(request) }
     await #expect(throws: NativeSessionFailure.self) { try await client.makeRemoteSession(request) }
@@ -103,7 +123,7 @@ func missingVPNNeverCallsNativeTransport(_ status: VPNRouteStatus) async throws 
     let diagnostics = RouteDiagnostics(mode: .localVPN)
     let failure = NativeSessionFailure(code: "pair_verify_failed", stage: "pair_verify_m2_signature", retryable: false)
     let client = RoutedNativeClient.wrap(stub(calls, failure: failure),
-        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"), diagnostics: diagnostics, check: { _ in .tunnel })
+        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"), diagnostics: diagnostics, check: { _ in .init(.tunnel, index: 7) })
     await #expect(throws: failure) { try await client.verifyRemotePairing(fixture()) }
     #expect(await calls.requests.count == 1)
     let snapshot = await diagnostics.snapshot()

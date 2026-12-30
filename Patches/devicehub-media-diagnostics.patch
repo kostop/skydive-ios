@@ -260,16 +260,26 @@
  
  typedef uint32_t DhVideoNegotiationOutcome;
  #define DH_VIDEO_NEGOTIATION_SUCCEEDED ((DhVideoNegotiationOutcome)1)
-@@ -252,6 +255,7 @@
- #define DH_HARDWARE_BUTTON_VOLUME_DOWN ((DhHardwareButton)4)
- #define DH_HARDWARE_BUTTON_MUTE ((DhHardwareButton)5)
- #define DH_HARDWARE_BUTTON_SIRI ((DhHardwareButton)6)
-+#define DH_HARDWARE_BUTTON_SCREENSHOT ((DhHardwareButton)7)
- 
- typedef uint32_t DhButtonPhase;
- #define DH_BUTTON_PHASE_DOWN ((DhButtonPhase)1)
+@@ -316,7 +319,7 @@
+    * the remaining twelve bytes to be zero.
+    */
+   uint8_t address[16];
+-  /** Required for link-local IPv6; zero for IPv4 and global IPv6. */
++  /** Interface index for link-local IPv6 or scoped private IPv4; otherwise zero. */
+   uint32_t scope_id;
+   /** Nonzero TCP port. */
+   uint16_t port;
 --- a/Rust/DeviceHubFFI/src/abi.rs
 +++ b/Rust/DeviceHubFFI/src/abi.rs
+@@ -168,7 +168,7 @@
+     pub family: u32,
+     /// Network-order IPv4 or IPv6 address bytes.
+     pub address: [u8; 16],
+-    /// IPv6 interface scope, or zero for IPv4/global IPv6.
++    /// Interface index for link-local IPv6 or scoped private IPv4; otherwise zero.
+     pub scope_id: u32,
+     /// Nonzero TCP port.
+     pub port: u16,
 @@ -336,6 +336,8 @@
      InputReady = 18,
      /// `display_geometry` contains device-reported orientation and pixel geometry.
@@ -288,18 +298,25 @@
  }
  
  /// Result of configuring the caller-owned video receiver.
-@@ -430,6 +434,8 @@
-     Mute = 5,
-     /// Siri.
-     Siri = 6,
-+    /// Take a system screenshot with Side + Volume Up (tap only).
-+    Screenshot = 7,
- }
- 
- /// Stateful hardware-button transition.
 --- a/Rust/DeviceHubFFI/src/model.rs
 +++ b/Rust/DeviceHubFFI/src/model.rs
-@@ -348,6 +348,7 @@
+@@ -254,6 +254,7 @@
+ #[derive(Clone, Debug)]
+ pub(crate) struct RemoteService {
+     pub(crate) endpoint: SocketAddr,
++    pub(crate) ipv4_interface: u32,
+     pub(crate) identifier: String,
+     auth_tags: Vec<[u8; 6]>,
+ }
+@@ -298,6 +299,7 @@
+             .collect();
+         Ok(Self {
+             endpoint,
++            ipv4_interface: if endpoint.is_ipv4() { raw.endpoint.scope_id } else { 0 },
+             identifier,
+             auth_tags,
+         })
+@@ -348,6 +350,7 @@
  /// Copied operation-specific state for an authenticated remote session.
  #[derive(Clone, Debug)]
  pub(crate) enum RemoteMode {
@@ -307,7 +324,7 @@
      Screenshot,
      ControlStream,
      PairVerify,
-@@ -479,6 +480,14 @@
+@@ -479,6 +482,14 @@
              "Video negotiator offer is invalid.",
          )?;
          let mode = match raw.operation {
@@ -322,25 +339,54 @@
              value if value == crate::abi::DhRemoteOperation::Screenshot as u32 => {
                  if !offer.is_empty() {
                      return Err(ValidationError::new(
-@@ -616,6 +625,7 @@
-             value if value == DhHardwareButton::VolumeDown as u32 => DhHardwareButton::VolumeDown,
-             value if value == DhHardwareButton::Mute as u32 => DhHardwareButton::Mute,
-             value if value == DhHardwareButton::Siri as u32 => DhHardwareButton::Siri,
-+            value if value == DhHardwareButton::Screenshot as u32 => DhHardwareButton::Screenshot,
-             _ => return Err(ValidationError::new("Hardware button is invalid.")),
-         };
-         let phase = match raw.phase {
-@@ -625,6 +635,9 @@
-             value if value == DhButtonPhase::Tap as u32 => DhButtonPhase::Tap,
-             _ => return Err(ValidationError::new("Hardware-button phase is invalid.")),
-         };
-+        if button == DhHardwareButton::Screenshot && phase != DhButtonPhase::Tap {
-+            return Err(ValidationError::new("System screenshots require a button tap."));
-+        }
-         Ok((raw.generation, Self { button, phase }))
+@@ -793,7 +804,7 @@
      }
- }
-@@ -945,6 +958,16 @@
+     match raw.family {
+         value if value == DhIpFamily::Ipv4 as u32 => {
+-            if raw.scope_id != 0 || raw.address[4..].iter().any(|byte| *byte != 0) {
++            if raw.address[4..].iter().any(|byte| *byte != 0) {
+                 return Err(ValidationError::new("Resolved IPv4 endpoint is invalid."));
+             }
+             let address = Ipv4Addr::new(
+@@ -802,7 +813,9 @@
+                 raw.address[2],
+                 raw.address[3],
+             );
+-            if address.is_unspecified() || address.is_multicast() {
++            if address.is_unspecified() || address.is_multicast()
++                || (raw.scope_id != 0 && !address.is_private())
++            {
+                 return Err(ValidationError::new("Resolved IPv4 endpoint is invalid."));
+             }
+             Ok(SocketAddr::new(IpAddr::V4(address), raw.port))
+@@ -852,9 +865,26 @@
+     }
+ 
+     #[test]
++    fn scoped_ipv4_requires_a_private_peer() {
++        let mut raw = DhResolvedEndpoint {
++            struct_size: size_of::<DhResolvedEndpoint>() as u32,
++            family: DhIpFamily::Ipv4 as u32,
++            address: [0; 16],
++            scope_id: 7,
++            port: 49152,
++            reserved: 0,
++        };
++        raw.address[..4].copy_from_slice(&[192, 0, 2, 1]);
++        assert!(copy_endpoint(&raw).is_err());
++        raw.address[0] = 10;
++        assert_eq!(copy_endpoint(&raw).unwrap().port(), 49152);
++    }
++
++    #[test]
+     fn endpoint_preserves_ipv6_scope_and_changes_only_the_port() {
+         let service = RemoteService {
+             endpoint: "[fe80::1234%7]:1234".parse().unwrap(),
++            ipv4_interface: 0,
+             identifier: "1837DF10-6CE8-4272-BC85-D4B287E4D18F".into(),
+             auth_tags: vec![[1; 6]],
+         };
+@@ -945,6 +975,16 @@
              .is_err(),
              "Pair Verify discovery must not retain media state"
          );
@@ -357,43 +403,6 @@
      }
  
      fn matching_auth_tag() -> [u8; 6] {
-@@ -1145,9 +1168,35 @@
-                 }
-             )
-         );
-+        assert_eq!(
-+            HardwareButtonIntent::copy_from(&DhHardwareButtonInput {
-+                button: DhHardwareButton::Screenshot as u32,
-+                phase: DhButtonPhase::Tap as u32,
-+                ..button
-+            })
-+            .unwrap(),
-+            (
-+                generation,
-+                HardwareButtonIntent {
-+                    button: DhHardwareButton::Screenshot,
-+                    phase: DhButtonPhase::Tap,
-+                }
-+            )
-+        );
-+        for invalid_phase in [DhButtonPhase::Down, DhButtonPhase::Up, DhButtonPhase::Cancel] {
-+            assert!(
-+                HardwareButtonIntent::copy_from(&DhHardwareButtonInput {
-+                    button: DhHardwareButton::Screenshot as u32,
-+                    phase: invalid_phase as u32,
-+                    ..button
-+                })
-+                .is_err()
-+            );
-+        }
-         assert!(
-             HardwareButtonIntent::copy_from(&DhHardwareButtonInput {
--                button: 7,
-+                button: 8,
-+                phase: DhButtonPhase::Tap as u32,
-                 ..button
-             })
-             .is_err()
 --- a/Rust/DeviceHubFFI/src/session.rs
 +++ b/Rust/DeviceHubFFI/src/session.rs
 @@ -153,6 +153,7 @@
@@ -625,7 +634,50 @@
              (
 --- a/Rust/DeviceHubFFI/src/protocol.rs
 +++ b/Rust/DeviceHubFFI/src/protocol.rs
-@@ -402,6 +402,12 @@
+@@ -219,6 +219,24 @@
+     emitter.phase(DhConnectionPhase::Ready, DhSessionState::Completed)
+ }
+ 
++// Keep Pair Verify and the negotiated tunnel on the same verified VPN.
++async fn connect_remote(endpoint: SocketAddr, interface: u32) -> std::io::Result<TcpStream> {
++    let Some(index) = std::num::NonZeroU32::new(interface) else {
++        return TcpStream::connect(endpoint).await;
++    };
++    #[cfg(any(target_os = "ios", target_os = "macos"))]
++    {
++        let socket = tokio::net::TcpSocket::new_v4()?;
++        socket2::SockRef::from(&socket).bind_device_by_index_v4(Some(index))?;
++        socket.connect(endpoint).await
++    }
++    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
++    {
++        let _ = index;
++        Err(std::io::ErrorKind::Unsupported.into())
++    }
++}
++
+ async fn run_remote(
+     operation: RemoteOperation,
+     emitter: EventEmitter,
+@@ -236,7 +254,7 @@
+             true,
+             "Unable to connect to the authenticated remote-pairing endpoint.",
+         ),
+-        TcpStream::connect(operation.service.endpoint),
++        connect_remote(operation.service.endpoint, operation.service.ipv4_interface),
+     )
+     .await?;
+     let socket = RpPairingSocket::new(stream);
+@@ -325,7 +343,7 @@
+             true,
+             "Unable to connect to the target's secure tunnel listener.",
+         ),
+-        TcpStream::connect(tunnel_endpoint),
++        connect_remote(tunnel_endpoint, operation.service.ipv4_interface),
+     )
+     .await?;
+     let tunnel = stage(
+@@ -402,6 +420,12 @@
      let readiness = verify_developer_readiness(&mut adapter, &mut handshake).await?;
  
      match operation.mode {
@@ -638,7 +690,7 @@
          RemoteMode::Screenshot => {
              capture_screenshot(&readiness, &mut adapter, &mut handshake, &emitter).await?;
              stage(
-@@ -469,12 +475,20 @@
+@@ -469,12 +493,20 @@
      provider: &mut impl RsdProvider,
      handshake: &mut RsdHandshake,
      emitter: &EventEmitter,
@@ -660,7 +712,7 @@
      let screenshot = stage(
          SCREENSHOT_TIMEOUT,
          PublicFailure::new(
-@@ -494,7 +508,195 @@
+@@ -494,7 +526,195 @@
              "The target returned an invalid PNG screenshot.",
          )
      })?;
@@ -857,7 +909,7 @@
  }
  
  fn nonzero_video_ssrc(identifier: uuid::Uuid) -> u32 {
-@@ -737,7 +939,7 @@
+@@ -737,7 +957,7 @@
                  let trace_label = input_trace_label(&command);
                  if let Err(failure) = handle_control_command(
                          command,
@@ -866,238 +918,7 @@
                          VIDEO_SENDER_PORT,
                          &mut universal_hid,
                          keyboard_service_id,
-@@ -780,6 +982,7 @@
-                 DhHardwareButton::VolumeDown => "button_volume_down",
-                 DhHardwareButton::Mute => "button_mute",
-                 DhHardwareButton::Siri => "button_siri",
-+                DhHardwareButton::Screenshot => "button_screenshot",
-             }
-             .into(),
-         ),
-@@ -1049,6 +1252,16 @@
- 
- trait HardwareButtonSink {
-     async fn send(&mut self, button: HardwareButton, state: ButtonState) -> Result<(), HidError>;
-+
-+    /// Sends a raw IndigoHID button transition without consulting Indigo's local
-+    /// press tracker, allowing bounded cancellation after a timed-out Down write.
-+    async fn send_untracked(
-+        &mut self,
-+        button: HardwareButton,
-+        state: ButtonState,
-+    ) -> Result<(), HidError> {
-+        self.send(button, state).await
-+    }
- }
- 
- /// Returns the minimum press duration iOS requires for a semantic button tap.
-@@ -1070,6 +1283,16 @@
-     async fn send(&mut self, button: HardwareButton, state: ButtonState) -> Result<(), HidError> {
-         self.send_hardware_button(button, state).await
-     }
-+
-+    async fn send_untracked(
-+        &mut self,
-+        button: HardwareButton,
-+        state: ButtonState,
-+    ) -> Result<(), HidError> {
-+        let (usage_page, usage_code) = button.usage();
-+        self.send_button(u64::from(usage_page), u64::from(usage_code), state)
-+            .await
-+    }
- }
- 
- async fn handle_hardware_button_with_sink(
-@@ -1084,6 +1307,7 @@
-         DhHardwareButton::VolumeDown => HardwareButton::VolumeDown,
-         DhHardwareButton::Mute => HardwareButton::Mute,
-         DhHardwareButton::Siri => HardwareButton::Siri,
-+        DhHardwareButton::Screenshot => return tap_system_screenshot(cleanup, sink).await,
-     };
-     match intent.phase {
-         DhButtonPhase::Down => {
-@@ -1118,6 +1342,180 @@
-     Ok(())
- }
- 
-+const SCREENSHOT_HOLD: Duration = Duration::from_millis(80);
-+const SCREENSHOT_COMBO_BUDGET: Duration = Duration::from_millis(350);
-+const SCREENSHOT_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
-+const SCREENSHOT_DRAIN_DELAY: Duration = Duration::from_millis(100);
-+
-+const fn screenshot_delivery_timeout() -> PublicFailure {
-+    // Reuse `input_delivery_failed` so NativeSessionFailure.allowedCodes preserves
-+    // code, stage, and retryability across the Swift FFI boundary.
-+    PublicFailure::new(
-+        "input_delivery_failed",
-+        "hardware_button_input",
-+        true,
-+        "The authenticated input service timed out during the screenshot combo.",
-+    )
-+}
-+
-+async fn tap_system_screenshot(
-+    cleanup: &mut InputCleanupState,
-+    sink: &mut impl HardwareButtonSink,
-+) -> Result<(), PublicFailure> {
-+    // IndigoHID Consumer Page 0x0C: Side/Lock 0x30 and Volume Up 0xE9.
-+    // Send the downs consecutively with no delay between them so they overlap,
-+    // and strictly bound how long Side stays held (well below Siri / SOS).
-+    let side = HardwareButton::Lock;
-+    let volume = HardwareButton::VolumeUp;
-+    match tokio::time::timeout(SCREENSHOT_RELEASE_TIMEOUT, sink.send(side, ButtonState::Down)).await
-+    {
-+        Ok(Ok(())) => cleanup.pressed_buttons.push(side),
-+        Ok(Err(error @ HidError::Input(_))) => {
-+            // Rejected locally before any wire write.
-+            return Err(classify_hid_error(error, "hardware_button_input"));
-+        }
-+        other => {
-+            // On either a timeout or a transport error (`HidError::Device`),
-+            // the userspace TCP stack may still have queued Down bytes while
-+            // Indigo's local tracker only commits after the write completes.
-+            // Cancel directly via the untracked raw button path instead of
-+            // deferring to tracked cleanup (which would reject unmatched cancels).
-+            if matches!(
-+                tokio::time::timeout(
-+                    SCREENSHOT_RELEASE_TIMEOUT,
-+                    sink.send_untracked(side, ButtonState::Canceled),
-+                )
-+                .await,
-+                Ok(Ok(()))
-+            ) {
-+                tokio::time::sleep(SCREENSHOT_DRAIN_DELAY).await;
-+            }
-+            return match other {
-+                Ok(Err(error)) => Err(classify_hid_error(error, "hardware_button_input")),
-+                Err(_) => Err(screenshot_delivery_timeout()),
-+                Ok(Ok(())) => unreachable!(),
-+            };
-+        }
-+    }
-+
-+    let side_deadline = tokio::time::Instant::now() + SCREENSHOT_COMBO_BUDGET;
-+    let mut volume_committed_down = false;
-+    let mut volume_uncertain_down = false;
-+    let mut any_release_succeeded = false;
-+
-+    let volume_result: Result<(), PublicFailure> =
-+        match tokio::time::timeout_at(side_deadline, sink.send(volume, ButtonState::Down)).await {
-+            Ok(Ok(())) => {
-+                volume_committed_down = true;
-+                cleanup.pressed_buttons.push(volume);
-+                let hold_until = (tokio::time::Instant::now() + SCREENSHOT_HOLD).min(side_deadline);
-+                tokio::time::sleep_until(hold_until).await;
-+                match tokio::time::timeout_at(side_deadline, sink.send(volume, ButtonState::Up))
-+                    .await
-+                {
-+                    Ok(Ok(())) => {
-+                        volume_committed_down = false;
-+                        any_release_succeeded = true;
-+                        remove_last_button(&mut cleanup.pressed_buttons, volume);
-+                        Ok(())
-+                    }
-+                    Ok(Err(error)) => Err(classify_hid_error(error, "hardware_button_input")),
-+                    Err(_) => Err(screenshot_delivery_timeout()),
-+                }
-+            }
-+            Ok(Err(error @ HidError::Input(_))) => {
-+                Err(classify_hid_error(error, "hardware_button_input"))
-+            }
-+            Ok(Err(error @ HidError::Device(_))) => {
-+                // Transport write/flush error may leave queued Down bytes while
-+                // Indigo's local tracker did not commit Volume Up.
-+                volume_uncertain_down = true;
-+                Err(classify_hid_error(error, "hardware_button_input"))
-+            }
-+            Err(_) => {
-+                // Volume Up Down may have reached iOS before the deadline, while
-+                // Indigo's local tracker did not commit it.
-+                volume_uncertain_down = true;
-+                Err(screenshot_delivery_timeout())
-+            }
-+        };
-+
-+    // Always prioritize releasing Side immediately before returning to generic
-+    // session cleanup (which cancels keyboard/touch before hardware buttons).
-+    let side_release: Result<(), PublicFailure> =
-+        match tokio::time::timeout(SCREENSHOT_RELEASE_TIMEOUT, sink.send(side, ButtonState::Up))
-+            .await
-+        {
-+            Ok(Ok(())) => {
-+                any_release_succeeded = true;
-+                remove_last_button(&mut cleanup.pressed_buttons, side);
-+                Ok(())
-+            }
-+            Ok(Err(error)) => {
-+                if matches!(
-+                    tokio::time::timeout(
-+                        SCREENSHOT_RELEASE_TIMEOUT,
-+                        sink.send(side, ButtonState::Canceled),
-+                    )
-+                    .await,
-+                    Ok(Ok(()))
-+                ) {
-+                    any_release_succeeded = true;
-+                    remove_last_button(&mut cleanup.pressed_buttons, side);
-+                }
-+                Err(classify_hid_error(error, "hardware_button_input"))
-+            }
-+            Err(_) => {
-+                if matches!(
-+                    tokio::time::timeout(
-+                        SCREENSHOT_RELEASE_TIMEOUT,
-+                        sink.send(side, ButtonState::Canceled),
-+                    )
-+                    .await,
-+                    Ok(Ok(()))
-+                ) {
-+                    any_release_succeeded = true;
-+                    remove_last_button(&mut cleanup.pressed_buttons, side);
-+                }
-+                Err(screenshot_delivery_timeout())
-+            }
-+        };
-+
-+    // Attempt bounded screenshot-specific Volume Up recovery after Side.
-+    if volume_committed_down {
-+        if matches!(
-+            tokio::time::timeout(
-+                SCREENSHOT_RELEASE_TIMEOUT,
-+                sink.send(volume, ButtonState::Canceled),
-+            )
-+            .await,
-+            Ok(Ok(()))
-+        ) {
-+            any_release_succeeded = true;
-+            remove_last_button(&mut cleanup.pressed_buttons, volume);
-+        }
-+    } else if volume_uncertain_down {
-+        if matches!(
-+            tokio::time::timeout(
-+                SCREENSHOT_RELEASE_TIMEOUT,
-+                sink.send_untracked(volume, ButtonState::Canceled),
-+            )
-+            .await,
-+            Ok(Ok(()))
-+        ) {
-+            any_release_succeeded = true;
-+        }
-+    }
-+
-+    if any_release_succeeded {
-+        // dtuhidd processes these writes asynchronously and can drop a late UP
-+        // or Canceled write if teardown closes the connection immediately.
-+        tokio::time::sleep(SCREENSHOT_DRAIN_DELAY).await;
-+    }
-+
-+    volume_result.and(side_release)
-+}
-+
- fn remove_last_button(buttons: &mut Vec<HardwareButton>, button: HardwareButton) {
-     if let Some(index) = buttons.iter().rposition(|candidate| *candidate == button) {
-         buttons.remove(index);
-@@ -1127,7 +1525,7 @@
+@@ -1127,7 +1347,7 @@
  #[allow(clippy::too_many_arguments)]
  async fn handle_control_command(
      command: ControlCommand,
@@ -1106,7 +927,7 @@
      remote_video_port: u16,
      universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
      keyboard_service_id: u64,
-@@ -1137,6 +1535,7 @@
+@@ -1137,6 +1357,7 @@
  ) -> Result<(), PublicFailure> {
      match command {
          ControlCommand::VideoControlDatagram(datagram) => video_udp
@@ -1114,300 +935,6 @@
              .send_to(remote_video_port, datagram.bytes)
              .await
              .map_err(|_| video_control_delivery_failed()),
-@@ -3486,6 +3885,293 @@
-         }
-     }
- 
-+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-+    enum RecordedButtonWrite {
-+        Tracked(HardwareButton, ButtonState),
-+        Untracked(HardwareButton, ButtonState),
-+    }
-+
-+    /// Models IndigoHidClient's actual ButtonTracker semantics: tracked sends
-+    /// validate transitions up front and commit state only after the write
-+    /// completes without error or timeout, while untracked sends write directly.
-+    #[derive(Default)]
-+    struct TrackedHardwareButtonSink {
-+        pressed: BTreeSet<HardwareButton>,
-+        writes: Vec<RecordedButtonWrite>,
-+        fail_at: BTreeSet<usize>,
-+        stall_at: BTreeSet<usize>,
-+    }
-+
-+    impl HardwareButtonSink for TrackedHardwareButtonSink {
-+        async fn send(
-+            &mut self,
-+            button: HardwareButton,
-+            state: ButtonState,
-+        ) -> Result<(), HidError> {
-+            let mut next = self.pressed.clone();
-+            let valid = match state {
-+                ButtonState::Down => next.insert(button),
-+                ButtonState::Up | ButtonState::Canceled => next.remove(&button),
-+            };
-+            if !valid {
-+                return Err(KeyboardUsage::new(u16::MAX).unwrap_err().into());
-+            }
-+            self.writes.push(RecordedButtonWrite::Tracked(button, state));
-+            let step = self.writes.len();
-+            if self.stall_at.contains(&step) {
-+                tokio::time::sleep(Duration::from_secs(5)).await;
-+            }
-+            if self.fail_at.contains(&step) {
-+                return Err(HidError::Device(IdeviceError::ServiceNotFound));
-+            }
-+            self.pressed = next;
-+            Ok(())
-+        }
-+
-+        async fn send_untracked(
-+            &mut self,
-+            button: HardwareButton,
-+            state: ButtonState,
-+        ) -> Result<(), HidError> {
-+            self.writes
-+                .push(RecordedButtonWrite::Untracked(button, state));
-+            let step = self.writes.len();
-+            if self.stall_at.contains(&step) {
-+                tokio::time::sleep(Duration::from_secs(5)).await;
-+            }
-+            if self.fail_at.contains(&step) {
-+                return Err(HidError::Device(IdeviceError::ServiceNotFound));
-+            }
-+            Ok(())
-+        }
-+    }
-+
-+    #[tokio::test]
-+    async fn screenshot_recovers_side_then_volume_when_volume_release_fails() {
-+        let intent = crate::model::HardwareButtonIntent {
-+            button: DhHardwareButton::Screenshot,
-+            phase: DhButtonPhase::Tap,
-+        };
-+        let mut cleanup = InputCleanupState::default();
-+        let mut sink = TrackedHardwareButtonSink {
-+            fail_at: BTreeSet::from([3]),
-+            ..Default::default()
-+        };
-+        let failure = handle_hardware_button_with_sink(intent, &mut cleanup, &mut sink)
-+            .await
-+            .unwrap_err();
-+        assert_eq!(failure.code, "input_delivery_failed");
-+        assert_eq!(failure.stage, "hardware_button_input");
-+        assert!(failure.retryable);
-+        assert_eq!(
-+            sink.writes,
-+            vec![
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Up),
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Up),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Canceled),
-+            ]
-+        );
-+        assert!(sink.pressed.is_empty());
-+        assert!(cleanup.pressed_buttons.is_empty());
-+    }
-+
-+    #[tokio::test]
-+    async fn screenshot_prioritizes_side_cancel_recovery_before_cleanup() {
-+        let intent = crate::model::HardwareButtonIntent {
-+            button: DhHardwareButton::Screenshot,
-+            phase: DhButtonPhase::Tap,
-+        };
-+        let mut cleanup = InputCleanupState::default();
-+        let mut sink = TrackedHardwareButtonSink {
-+            fail_at: BTreeSet::from([4]),
-+            ..Default::default()
-+        };
-+        let failure = handle_hardware_button_with_sink(intent, &mut cleanup, &mut sink)
-+            .await
-+            .unwrap_err();
-+        assert_eq!(failure.code, "input_delivery_failed");
-+        assert_eq!(
-+            sink.writes,
-+            vec![
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Up),
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Up),
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Canceled),
-+            ]
-+        );
-+        assert!(sink.pressed.is_empty());
-+        assert!(cleanup.pressed_buttons.is_empty());
-+
-+        let mut stuck_cleanup = InputCleanupState::default();
-+        let mut stuck_sink = TrackedHardwareButtonSink {
-+            fail_at: BTreeSet::from([4, 5]),
-+            ..Default::default()
-+        };
-+        let failure = handle_hardware_button_with_sink(intent, &mut stuck_cleanup, &mut stuck_sink)
-+            .await
-+            .unwrap_err();
-+        assert_eq!(failure.code, "input_delivery_failed");
-+        assert_eq!(stuck_cleanup.pressed_buttons, vec![HardwareButton::Lock]);
-+    }
-+
-+    #[tokio::test]
-+    async fn screenshot_uses_untracked_cancel_on_uncertain_down_timeout() {
-+        let intent = crate::model::HardwareButtonIntent {
-+            button: DhHardwareButton::Screenshot,
-+            phase: DhButtonPhase::Tap,
-+        };
-+
-+        // Side Down times out: tracker did not commit Side, so recovery uses
-+        // the untracked raw cancel path instead of tripping InvalidStateTransition.
-+        let mut cleanup_side = InputCleanupState::default();
-+        let mut stall_side = TrackedHardwareButtonSink {
-+            stall_at: BTreeSet::from([1]),
-+            ..Default::default()
-+        };
-+        let started = tokio::time::Instant::now();
-+        let failure = handle_hardware_button_with_sink(intent, &mut cleanup_side, &mut stall_side)
-+            .await
-+            .unwrap_err();
-+        assert!(started.elapsed() < Duration::from_secs(2));
-+        assert_eq!(failure.code, "input_delivery_failed");
-+        assert_eq!(failure.stage, "hardware_button_input");
-+        assert!(failure.retryable);
-+        assert_eq!(
-+            stall_side.writes,
-+            vec![
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Down),
-+                RecordedButtonWrite::Untracked(HardwareButton::Lock, ButtonState::Canceled),
-+            ]
-+        );
-+        assert!(stall_side.pressed.is_empty());
-+        assert!(cleanup_side.pressed_buttons.is_empty());
-+
-+        // Volume Up Down times out: release tracked Side first, then cancel
-+        // uncertain Volume Up via the untracked raw path.
-+        let mut cleanup_vol = InputCleanupState::default();
-+        let mut stall_vol = TrackedHardwareButtonSink {
-+            stall_at: BTreeSet::from([2]),
-+            ..Default::default()
-+        };
-+        let started = tokio::time::Instant::now();
-+        let failure = handle_hardware_button_with_sink(intent, &mut cleanup_vol, &mut stall_vol)
-+            .await
-+            .unwrap_err();
-+        assert!(started.elapsed() < Duration::from_secs(2));
-+        assert_eq!(failure.code, "input_delivery_failed");
-+        assert_eq!(
-+            stall_vol.writes,
-+            vec![
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Up),
-+                RecordedButtonWrite::Untracked(HardwareButton::VolumeUp, ButtonState::Canceled),
-+            ]
-+        );
-+        assert!(stall_vol.pressed.is_empty());
-+        assert!(cleanup_vol.pressed_buttons.is_empty());
-+
-+        // Volume Up Up times out: release tracked Side first, then cancel
-+        // tracked Volume Up.
-+        let mut cleanup_vol_up = InputCleanupState::default();
-+        let mut stall_vol_up = TrackedHardwareButtonSink {
-+            stall_at: BTreeSet::from([3]),
-+            ..Default::default()
-+        };
-+        let started = tokio::time::Instant::now();
-+        let failure =
-+            handle_hardware_button_with_sink(intent, &mut cleanup_vol_up, &mut stall_vol_up)
-+                .await
-+                .unwrap_err();
-+        assert!(started.elapsed() < Duration::from_secs(2));
-+        assert_eq!(failure.code, "input_delivery_failed");
-+        assert_eq!(
-+            stall_vol_up.writes,
-+            vec![
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Up),
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Up),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Canceled),
-+            ]
-+        );
-+        assert!(stall_vol_up.pressed.is_empty());
-+        assert!(cleanup_vol_up.pressed_buttons.is_empty());
-+    }
-+
-+    #[tokio::test]
-+    async fn screenshot_uses_untracked_cancel_on_down_transport_error_only() {
-+        let intent = crate::model::HardwareButtonIntent {
-+            button: DhHardwareButton::Screenshot,
-+            phase: DhButtonPhase::Tap,
-+        };
-+
-+        // Side Down transport error: bytes may be queued in TCP; cancel untracked.
-+        let mut cleanup_side = InputCleanupState::default();
-+        let mut err_side = TrackedHardwareButtonSink {
-+            fail_at: BTreeSet::from([1]),
-+            ..Default::default()
-+        };
-+        let failure = handle_hardware_button_with_sink(intent, &mut cleanup_side, &mut err_side)
-+            .await
-+            .unwrap_err();
-+        assert_eq!(failure.code, "input_delivery_failed");
-+        assert_eq!(
-+            err_side.writes,
-+            vec![
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Down),
-+                RecordedButtonWrite::Untracked(HardwareButton::Lock, ButtonState::Canceled),
-+            ]
-+        );
-+        assert!(cleanup_side.pressed_buttons.is_empty());
-+
-+        // Volume Up Down transport error: release tracked Side first, then cancel
-+        // uncertain Volume Up via the untracked raw path.
-+        let mut cleanup_vol = InputCleanupState::default();
-+        let mut err_vol = TrackedHardwareButtonSink {
-+            fail_at: BTreeSet::from([2]),
-+            ..Default::default()
-+        };
-+        let failure = handle_hardware_button_with_sink(intent, &mut cleanup_vol, &mut err_vol)
-+            .await
-+            .unwrap_err();
-+        assert_eq!(failure.code, "input_delivery_failed");
-+        assert_eq!(
-+            err_vol.writes,
-+            vec![
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::VolumeUp, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Up),
-+                RecordedButtonWrite::Untracked(HardwareButton::VolumeUp, ButtonState::Canceled),
-+            ]
-+        );
-+        assert!(cleanup_vol.pressed_buttons.is_empty());
-+
-+        // Local validation error (`HidError::Input`) on Volume Up Down (already
-+        // pressed): release Side without sending an extra untracked cancel.
-+        let mut cleanup_input_err = InputCleanupState::default();
-+        let mut input_err_sink = TrackedHardwareButtonSink {
-+            pressed: BTreeSet::from([HardwareButton::VolumeUp]),
-+            ..Default::default()
-+        };
-+        let failure =
-+            handle_hardware_button_with_sink(intent, &mut cleanup_input_err, &mut input_err_sink)
-+                .await
-+                .unwrap_err();
-+        assert_eq!(failure.code, "invalid_input_transition");
-+        assert_eq!(
-+            input_err_sink.writes,
-+            vec![
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Down),
-+                RecordedButtonWrite::Tracked(HardwareButton::Lock, ButtonState::Up),
-+            ]
-+        );
-+        assert!(cleanup_input_err.pressed_buttons.is_empty());
-+    }
-+
-     #[test]
-     fn hardware_button_taps_use_the_device_required_hold_duration() {
-         assert_eq!(
 --- a/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
 +++ b/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
 @@ -74,6 +74,7 @@
@@ -2816,43 +2343,27 @@
          }
      }
  
---- a/Packages/DeviceHubKit/Sources/DeviceHubCore/RemoteCommands.swift
-+++ b/Packages/DeviceHubKit/Sources/DeviceHubCore/RemoteCommands.swift
-@@ -82,6 +82,7 @@
-     case siri
-     case volumeDown
-     case volumeUp
-+    case screenshot
- }
- 
- /// Relative display rotation supported by the remote device.
---- a/Sources/DeviceHubLive/DeviceHubNativeCommandEncoder.swift
-+++ b/Sources/DeviceHubLive/DeviceHubNativeCommandEncoder.swift
-@@ -57,6 +57,7 @@
-     case siri
-     case volumeDown
-     case volumeUp
-+    case screenshot
- }
- 
- /// Hardware-button phases represented by Device Hub FFI ABI version 2.
-@@ -244,6 +245,8 @@
-             .volumeDown
-         case .volumeUp:
-             .volumeUp
-+        case .screenshot:
-+            .screenshot
-         }
-     }
- 
---- a/Sources/DeviceHubLive/DeviceHubNativeCommandSender.swift
-+++ b/Sources/DeviceHubLive/DeviceHubNativeCommandSender.swift
-@@ -139,6 +139,8 @@
-             DH_HARDWARE_BUTTON_VOLUME_DOWN
-         case .volumeUp:
-             DH_HARDWARE_BUTTON_VOLUME_UP
-+        case .screenshot:
-+            DH_HARDWARE_BUTTON_SCREENSHOT
-         }
-         input.phase = switch phase {
-         case .down:
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionBoundary.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionBoundary.swift
+@@ -366,7 +366,9 @@
+                 address.elementsEqual([255, 255, 255, 255])
+             guard
+                 address.count == 4,
+-                scopeID == 0,
++                scopeID == 0 || address[0] == 10
++                    || (address[0] == 172 && (16 ... 31).contains(address[1]))
++                    || (address[0] == 192 && address[1] == 168),
+                 address.contains(where: { $0 != 0 }),
+                 !(224 ... 239).contains(Int(address[0])),
+                 !isLoopback,
+--- a/Rust/DeviceHubFFI/Cargo.toml
++++ b/Rust/DeviceHubFFI/Cargo.toml
+@@ -18,7 +18,7 @@
+ plist = "1.10"
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = "1.0"
+-socket2 = "0.6"
++socket2 = { version = "0.6", features = ["all"] }
+ tokio = { version = "1.53", features = ["io-util", "net", "rt", "sync", "time"] }
+ uuid = "1.24"
+ zeroize = { version = "1.8", features = ["derive"] }

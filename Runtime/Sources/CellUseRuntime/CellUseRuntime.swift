@@ -381,7 +381,7 @@ public final class CellUseRuntime {
         return result
     }
 
-    public static func nativeCommand(_ event: PhoneInputEvent, width: Int, height: Int) -> DeviceCommand {
+    public static func nativeCommand(_ event: PhoneInputEvent, width: Int, height: Int) throws -> DeviceCommand {
         func point(_ x: Double, _ y: Double) -> TargetPixelPoint {
             TargetPixelPoint(x: x * Double(width), y: y * Double(height))
         }
@@ -406,16 +406,12 @@ public final class CellUseRuntime {
             case .upArrow: .upArrow
             }
             return .keyTap(deviceKey, modifiers: nativeModifiers(modifiers))
-        case let .button(button):
-            let deviceButton: DeviceButton = switch button {
-            case .home: .home
-            case .volumeUp: .volumeUp
-            case .volumeDown: .volumeDown
-            case .mute: .mute
-            case .siri: .siri
-            case .screenshot: .screenshot
-            }
-            return .buttonTap(deviceButton)
+        case .button(.home): return .buttonTap(.home)
+        case .button(.volumeUp): return .buttonTap(.volumeUp)
+        case .button(.volumeDown): return .buttonTap(.volumeDown)
+        case .button(.mute): return .buttonTap(.mute)
+        case .button(.siri): return .buttonTap(.siri)
+        case .button(.screenshot): throw PhoneInputDelivery.Failure.invalidAction
         case let .insertText(text):
             #if canImport(UIKit)
             UIPasteboard.general.string = text
