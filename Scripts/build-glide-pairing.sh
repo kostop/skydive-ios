@@ -406,7 +406,7 @@ async fn handle_keyboard_intent_with_sink(
     stage(INPUT_TIMEOUT, orientation_state_failed(), orientation.current_orientation()).await?;
     let mut last_landscape = DhOrientation::LandscapeLeft;
     let mut previous_display: Option<DhOrientation> = None;'''),
-('''    let mut next_capture = tokio::time::Instant::now();''', '''    let mut next_capture = tokio::time::Instant::now();
+('''    let mut cleanup = InputCleanupState::default();''', '''    let mut cleanup = InputCleanupState::default();
     let mut last_input_at = tokio::time::Instant::now();
     let mut prev_frame_sig: (usize, u64) = (0, 0);
     let mut static_frames: u32 = 0;'''),
