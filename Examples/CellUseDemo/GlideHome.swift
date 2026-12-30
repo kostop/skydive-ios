@@ -424,7 +424,7 @@ struct GlideHome: View {
         .onChange(of:phase) { _, phase in
             if phase == .background { reconnect?.cancel(); live.background(true) }
             if phase == .active { account.restoreIfNeeded(); memory.syncAccount(account.contextScopeKey); live.background(false) }
-            model.sceneChanged(isBackground:phase == .background, streamingAudio:live.streaming)
+            model.sceneChanged(isBackground:phase == .background, streamingAudio:live.streaming || mcp.directControlActive)
             if phase == .active { handleShortcut() }
         }
     }

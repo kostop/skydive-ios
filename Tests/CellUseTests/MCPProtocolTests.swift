@@ -227,3 +227,96 @@ import Testing
         #expect(error["code"] as? Int == -32602)
     }
 }
+
+@Test func directControlToolsAndCoordinateNormalization() throws {
+    let tools = MCPRouter.toolDefinitions()
+    let names = Set(tools.compactMap { $0["name"] as? String })
+    for expected in [
+        "skydive_direct_connect",
+        "skydive_direct_disconnect",
+        "skydive_tap",
+        "skydive_swipe",
+        "skydive_type",
+        "skydive_press_key",
+        "skydive_press_button",
+        "skydive_launch_app",
+    ] {
+        #expect(names.contains(expected))
+    }
+
+    // String array helper
+    let args = MCPArguments(rawJSON: Data(#"{"modifiers":["cmd","shift"]}"#.utf8))
+    #expect(args.stringArray("modifiers") == ["cmd", "shift"])
+    #expect(args.stringArray("missing") == nil)
+
+    // Portrait normalized & edge clamping
+    let pNorm = try #require(MCPDirectCoordinates.normalize(
+        x: 0.5, y: 1.0, space: .auto,
+        screenshotWidth: 720, screenshotHeight: 1566,
+        nativeWidth: 1260, nativeHeight: 2736
+    ))
+    #expect(abs(pNorm.x - 0.5) < 0.0001)
+    #expect(pNorm.y >= 0.999 && pNorm.y < 1.0)
+
+    // Portrait screenshot pixel space (auto & explicit)
+    let pShot = try #require(MCPDirectCoordinates.normalize(
+        x: 360, y: 783, space: .auto,
+        screenshotWidth: 720, screenshotHeight: 1566,
+        nativeWidth: 1260, nativeHeight: 2736
+    ))
+    #expect(abs(pShot.x - 0.5) < 0.001)
+    #expect(abs(pShot.y - 0.5) < 0.001)
+
+    // Landscape screenshot pixel space (1566x720)
+    let lShot = try #require(MCPDirectCoordinates.normalize(
+        x: 783, y: 360, space: .screenshot,
+        screenshotWidth: 1566, screenshotHeight: 720,
+        nativeWidth: 2736, nativeHeight: 1260
+    ))
+    #expect(abs(lShot.x - 0.5) < 0.001)
+    #expect(abs(lShot.y - 0.5) < 0.001)
+
+    // Native pixel fallback in auto mode & explicit native space
+    let pNative = try #require(MCPDirectCoordinates.normalize(
+        x: 630, y: 2000, space: .auto,
+        screenshotWidth: 720, screenshotHeight: 1566,
+        nativeWidth: 1260, nativeHeight: 2736
+    ))
+    #expect(abs(pNative.x - 0.5) < 0.001)
+    #expect(abs(pNative.y - (2000.0 / 2736.0)) < 0.001)
+
+    // Custom reference screenshot dimensions
+    let custom = try #require(MCPDirectCoordinates.normalize(
+        x: 200, y: 400, space: .auto,
+        screenshotWidth: 720, screenshotHeight: 1566,
+        nativeWidth: 1260, nativeHeight: 2736,
+        imageWidth: 400, imageHeight: 800
+    ))
+    #expect(abs(custom.x - 0.5) < 0.001)
+    #expect(abs(custom.y - 0.5) < 0.001)
+
+    // Invalid / out-of-bounds rejected
+    #expect(MCPDirectCoordinates.normalize(
+        x: -1, y: 0.5, space: .auto,
+        screenshotWidth: 720, screenshotHeight: 1566,
+        nativeWidth: 1260, nativeHeight: 2736
+    ) == nil)
+    #expect(MCPDirectCoordinates.normalize(
+        x: 1.5, y: 0.5, space: .normalized,
+        screenshotWidth: 720, screenshotHeight: 1566,
+        nativeWidth: 1260, nativeHeight: 2736
+    ) == nil)
+    #expect(MCPDirectCoordinates.normalize(
+        x: 3000, y: 500, space: .auto,
+        screenshotWidth: 720, screenshotHeight: 1566,
+        nativeWidth: 1260, nativeHeight: 2736
+    ) == nil)
+
+    // Directional swipe
+    let up = try #require(MCPDirectCoordinates.directionalSwipe(direction: "up", distance: "medium"))
+    #expect(up.fromY > up.toY && abs(up.fromX - 0.5) < 0.001)
+    let left = try #require(MCPDirectCoordinates.directionalSwipe(direction: "left", distance: "large"))
+    #expect(left.fromX > left.toX && abs(left.fromY - 0.5) < 0.001)
+    #expect(MCPDirectCoordinates.directionalSwipe(direction: "diagonal") == nil)
+    #expect(MCPDirectCoordinates.directionalSwipe(direction: "up", distance: "huge") == nil)
+}

@@ -246,6 +246,105 @@ public struct MCPArguments: Sendable, Equatable {
         if let num = dictionary()[key] as? NSNumber { return num.intValue }
         return nil
     }
+
+    public func stringArray(_ key: String) -> [String]? {
+        if let list = dictionary()[key] as? [String] { return list }
+        if let raw = dictionary()[key] as? [Any] {
+            let strings = raw.compactMap { $0 as? String }
+            return strings.count == raw.count ? strings : nil
+        }
+        return nil
+    }
+}
+
+/// Orientation-aware coordinate & directional-swipe normalization for WDA-free
+/// direct HID control tools. Pure Foundation so Linux & macOS unit tests cover
+/// every space (`auto`, `normalized`, `screenshot`, `native`) and boundary.
+public enum MCPDirectCoordinates {
+    public enum Space: String, Sendable, Equatable {
+        case auto
+        case normalized
+        case screenshot
+        case native
+    }
+
+    private static let maxNormalized = 0.9999
+
+    private static func clampNormalized(_ value: Double) -> Double {
+        min(max(value, 0), maxNormalized)
+    }
+
+    public static func normalize(
+        x: Double,
+        y: Double,
+        space: Space = .auto,
+        screenshotWidth: Int,
+        screenshotHeight: Int,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        imageWidth: Int? = nil,
+        imageHeight: Int? = nil
+    ) -> (x: Double, y: Double)? {
+        guard x.isFinite, y.isFinite, x >= 0, y >= 0,
+              screenshotWidth > 0, screenshotHeight > 0,
+              nativeWidth > 0, nativeHeight > 0 else {
+            return nil
+        }
+        if space != .normalized, let imgW = imageWidth, let imgH = imageHeight {
+            guard imgW > 0, imgH > 0, x <= Double(imgW), y <= Double(imgH) else { return nil }
+            return (clampNormalized(x / Double(imgW)), clampNormalized(y / Double(imgH)))
+        }
+        switch space {
+        case .normalized:
+            guard x <= 1.0, y <= 1.0 else { return nil }
+            return (clampNormalized(x), clampNormalized(y))
+        case .native:
+            guard x <= Double(nativeWidth), y <= Double(nativeHeight) else { return nil }
+            return (clampNormalized(x / Double(nativeWidth)), clampNormalized(y / Double(nativeHeight)))
+        case .screenshot:
+            guard x <= Double(screenshotWidth), y <= Double(screenshotHeight) else { return nil }
+            return (clampNormalized(x / Double(screenshotWidth)), clampNormalized(y / Double(screenshotHeight)))
+        case .auto:
+            if x <= 1.0 && y <= 1.0 {
+                return (clampNormalized(x), clampNormalized(y))
+            }
+            if x <= Double(screenshotWidth) && y <= Double(screenshotHeight) {
+                return (clampNormalized(x / Double(screenshotWidth)), clampNormalized(y / Double(screenshotHeight)))
+            }
+            if x <= Double(nativeWidth) && y <= Double(nativeHeight) {
+                return (clampNormalized(x / Double(nativeWidth)), clampNormalized(y / Double(nativeHeight)))
+            }
+            return nil
+        }
+    }
+
+    /// Maps a finger swipe direction (`up`, `down`, `left`, `right`) and optional
+    /// distance (`small`, `medium`, `large`) into normalized `[0, 1)` endpoints.
+    public static func directionalSwipe(
+        direction: String,
+        distance: String? = nil
+    ) -> (fromX: Double, fromY: Double, toX: Double, toY: Double)? {
+        let span: Double
+        switch (distance ?? "medium").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "small", "short", "fine": span = 0.18
+        case "medium", "normal", "": span = 0.45
+        case "large", "long", "big": span = 0.68
+        default: return nil
+        }
+        let half = span / 2.0
+        switch direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "up":
+            return (0.5, 0.5 + half, 0.5, 0.5 - half)
+        case "down":
+            return (0.5, 0.5 - half, 0.5, 0.5 + half)
+        case "left":
+            return (0.5 + half, 0.5, 0.5 - half, 0.5)
+        case "right":
+            return (0.5 - half, 0.5, 0.5 + half, 0.5)
+        default:
+            return nil
+        }
+    }
 }
 
 public struct MCPToolResult: Sendable, Equatable {
@@ -273,8 +372,9 @@ public struct MCPToolResult: Sendable, Equatable {
 public enum MCPRouter {
     public static let serverInstructions = """
     You are connected to Skydive running directly on an iPhone (iOS 27).
-    Use skydive_send_prompt(prompt=...) to send high-level Chinese or English instructions directly to Skydive's live vision/control agent, which autonomously taps, scrolls, launches apps, and types Unicode text via the bundled SkydiveKeyboard extension.
-    Use skydive_status(), skydive_get_replies(), and skydive_screenshot() to inspect state and verify results, skydive_system_screenshot() to trigger an iOS native screenshot (Side + Volume Up via IndigoHID), and skydive_start_session() / skydive_stop_session() / skydive_pause() / skydive_resume() to manage the live session.
+    Skydive supports two modes:
+    1. Autonomous OpenAI mode: call skydive_send_prompt(prompt=...) to send high-level Chinese or English tasks to Skydive's live vision/control agent, and skydive_start_session() / skydive_stop_session() / skydive_pause() / skydive_resume() / skydive_get_replies() to manage it.
+    2. WDA-free direct HID control mode (NO OpenAI session or ChatGPT login required): call skydive_direct_connect(), skydive_screenshot(auto_connect=true), skydive_tap(), skydive_swipe(), skydive_type(), skydive_press_key(), skydive_press_button(), skydive_launch_app(), skydive_system_screenshot(), and skydive_direct_disconnect(). All touch coordinates automatically adapt to portrait and landscape orientation, and skydive_type() types Chinese/Unicode via the bundled SkydiveKeyboard extension.
     """
 
     public static func toolDefinitions() -> [[String: Any]] {
@@ -448,7 +548,7 @@ public enum MCPRouter {
             ],
             [
                 "name": "skydive_system_screenshot",
-                "description": "Queue an iOS system screenshot hardware button combo (Side + Volume Up) via IndigoHID. Returns once the command is accepted; iOS saves the screenshot to Photos asynchronously.",
+                "description": "Queue an iOS system screenshot hardware button combo (Side + Volume Up) via IndigoHID. Works in both OpenAI live mode and WDA-free direct control mode. Returns once the command is accepted; iOS saves the screenshot to Photos asynchronously.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [String: Any](),
@@ -457,7 +557,7 @@ public enum MCPRouter {
             ],
             [
                 "name": "skydive_screenshot",
-                "description": "Capture and return the latest iPhone screen frame as a JPEG image (portrait or landscape, matching current orientation).",
+                "description": "Capture and return the latest iPhone screen frame as a JPEG image (portrait or landscape, matching current orientation). Works in both OpenAI live mode and WDA-free direct control mode.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -470,7 +570,220 @@ public enum MCPRouter {
                             "description": "JPEG compression quality (0.3..0.95). Default 0.75.",
                             "default": 0.75,
                         ],
+                        "auto_connect": [
+                            "type": "boolean",
+                            "description": "When true and no screen stream is active yet, automatically connect WDA-free direct phone control (without OpenAI) before capturing. Default false.",
+                            "default": false,
+                        ],
                     ],
+                ],
+            ],
+            [
+                "name": "skydive_direct_connect",
+                "description": "Connect WDA-free direct screen + IndigoHID phone control WITHOUT starting an OpenAI session or requiring ChatGPT sign-in. Starts a silent background keepalive and SkydiveKeyboard bridge so direct actions work across apps.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "include_screenshot": [
+                            "type": "boolean",
+                            "description": "Include an initial JPEG screenshot once connected. Default false.",
+                            "default": false,
+                        ],
+                    ],
+                ],
+            ],
+            [
+                "name": "skydive_direct_disconnect",
+                "description": "Disconnect WDA-free direct control mode, stop its silent background keepalive, and release phone control (also stops an active OpenAI session if running).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "close_app": [
+                            "type": "boolean",
+                            "description": "In USB bridge mode, also terminate the Skydive app process after disconnecting. Default false.",
+                            "default": false,
+                        ],
+                    ],
+                ],
+            ],
+            [
+                "name": "skydive_tap",
+                "description": "Directly tap, multi-tap, or long-press at (x, y) via IndigoHID without OpenAI. Automatically adapts to portrait and landscape orientation.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "x": [
+                            "type": "number",
+                            "description": "Horizontal coordinate: normalized [0..1], or pixel X in screenshot/native space.",
+                        ],
+                        "y": [
+                            "type": "number",
+                            "description": "Vertical coordinate: normalized [0..1], or pixel Y in screenshot/native space.",
+                        ],
+                        "count": [
+                            "type": "integer",
+                            "description": "Tap count (1..5, default 1). Ignored when duration is set for long press.",
+                            "default": 1,
+                        ],
+                        "duration": [
+                            "type": "number",
+                            "description": "Optional hold duration in seconds (0.05..5.0) to perform a long press instead of a tap.",
+                        ],
+                        "space": [
+                            "type": "string",
+                            "enum": ["auto", "normalized", "screenshot", "native"],
+                            "description": "Coordinate space: 'auto' (<=1 normalized, else default screenshot pixels, else native pixels), 'normalized', 'screenshot', or 'native'. Default 'auto'.",
+                            "default": "auto",
+                        ],
+                        "image_width": [
+                            "type": "integer",
+                            "description": "Optional reference screenshot width in pixels when passing custom-scaled pixel coordinates.",
+                        ],
+                        "image_height": [
+                            "type": "integer",
+                            "description": "Optional reference screenshot height in pixels when passing custom-scaled pixel coordinates.",
+                        ],
+                        "auto_connect": [
+                            "type": "boolean",
+                            "description": "Automatically connect WDA-free direct control if not connected yet. Default true.",
+                            "default": true,
+                        ],
+                        "include_screenshot": [
+                            "type": "boolean",
+                            "description": "Include a post-action JPEG screenshot after wait_after_ms. Default false.",
+                            "default": false,
+                        ],
+                        "wait_after_ms": [
+                            "type": "integer",
+                            "description": "Milliseconds to wait after the tap before returning or screenshotting (0..3000). Default 250.",
+                            "default": 250,
+                        ],
+                    ],
+                    "required": ["x", "y"],
+                ],
+            ],
+            [
+                "name": "skydive_swipe",
+                "description": "Directly swipe or scroll via IndigoHID without OpenAI. Supply either explicit (from_x, from_y, to_x, to_y) coordinates or a finger swipe direction ('up', 'down', 'left', 'right').",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "from_x": ["type": "number", "description": "Start X coordinate (normalized [0..1] or pixels)."],
+                        "from_y": ["type": "number", "description": "Start Y coordinate (normalized [0..1] or pixels)."],
+                        "to_x": ["type": "number", "description": "End X coordinate (normalized [0..1] or pixels)."],
+                        "to_y": ["type": "number", "description": "End Y coordinate (normalized [0..1] or pixels)."],
+                        "direction": [
+                            "type": "string",
+                            "enum": ["up", "down", "left", "right"],
+                            "description": "Finger swipe direction ('up' swipes finger upward to scroll content down; 'down' swipes finger downward to scroll content up; 'left' / 'right' swipe horizontally).",
+                        ],
+                        "distance": [
+                            "type": "string",
+                            "enum": ["small", "medium", "large"],
+                            "description": "Swipe span when using direction ('small', 'medium', 'large'). Default 'medium'.",
+                            "default": "medium",
+                        ],
+                        "duration": [
+                            "type": "number",
+                            "description": "Swipe duration in seconds (0.05..5.0). Default 0.30.",
+                            "default": 0.30,
+                        ],
+                        "space": [
+                            "type": "string",
+                            "enum": ["auto", "normalized", "screenshot", "native"],
+                            "description": "Coordinate space for explicit coordinates. Default 'auto'.",
+                            "default": "auto",
+                        ],
+                        "image_width": ["type": "integer", "description": "Optional reference screenshot width in pixels."],
+                        "image_height": ["type": "integer", "description": "Optional reference screenshot height in pixels."],
+                        "auto_connect": ["type": "boolean", "description": "Automatically connect direct control if needed. Default true.", "default": true],
+                        "include_screenshot": ["type": "boolean", "description": "Include a post-swipe JPEG screenshot. Default false.", "default": false],
+                        "wait_after_ms": ["type": "integer", "description": "Milliseconds to wait after swipe (0..3000). Default 350.", "default": 350],
+                    ],
+                ],
+            ],
+            [
+                "name": "skydive_type",
+                "description": "Directly type any Unicode / Chinese / English text into the focused iOS text field without OpenAI, using the bundled SkydiveKeyboard extension (with automatic keyboard switching and HID/clipboard fallback).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "text": [
+                            "type": "string",
+                            "description": "Non-empty Unicode text to insert (up to 32768 UTF-8 bytes).",
+                        ],
+                        "submit": [
+                            "type": "boolean",
+                            "description": "Press Return/Enter after inserting the text. Default false.",
+                            "default": false,
+                        ],
+                        "auto_connect": ["type": "boolean", "description": "Automatically connect direct control if needed. Default true.", "default": true],
+                        "include_screenshot": ["type": "boolean", "description": "Include a post-type JPEG screenshot. Default false.", "default": false],
+                        "wait_after_ms": ["type": "integer", "description": "Milliseconds to wait after typing (0..3000). Default 250.", "default": 250],
+                    ],
+                    "required": ["text"],
+                ],
+            ],
+            [
+                "name": "skydive_press_key",
+                "description": "Directly press a HID keyboard key or modifier shortcut without OpenAI (e.g. 'enter', 'backspace', 'tab', 'escape', 'space', 'up', 'down', 'left', 'right', or a single ASCII character with modifiers such as ['cmd'] + 'a'/'c'/'v').",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "key": [
+                            "type": "string",
+                            "description": "Key name ('enter', 'return', 'backspace', 'delete', 'escape', 'space', 'tab', 'up', 'down', 'left', 'right') or single printable ASCII character.",
+                        ],
+                        "modifiers": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "Optional modifier keys: 'cmd', 'ctrl', 'option', 'shift'.",
+                        ],
+                        "count": [
+                            "type": "integer",
+                            "description": "Repeat count (1..50). Default 1.",
+                            "default": 1,
+                        ],
+                        "auto_connect": ["type": "boolean", "description": "Automatically connect direct control if needed. Default true.", "default": true],
+                        "include_screenshot": ["type": "boolean", "description": "Include a post-key JPEG screenshot. Default false.", "default": false],
+                        "wait_after_ms": ["type": "integer", "description": "Milliseconds to wait after key press (0..3000). Default 200.", "default": 200],
+                    ],
+                    "required": ["key"],
+                ],
+            ],
+            [
+                "name": "skydive_press_button",
+                "description": "Directly press an iOS hardware button or system navigation gesture via IndigoHID without OpenAI.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "button": [
+                            "type": "string",
+                            "enum": ["home", "volume_up", "volume_down", "mute", "siri", "screenshot", "spotlight", "app_switcher", "control_center", "notification_center", "back"],
+                            "description": "Hardware button ('home', 'volume_up', 'volume_down', 'mute', 'siri', 'screenshot') or system gesture ('spotlight', 'app_switcher', 'control_center', 'notification_center', 'back').",
+                        ],
+                        "auto_connect": ["type": "boolean", "description": "Automatically connect direct control if needed. Default true.", "default": true],
+                        "include_screenshot": ["type": "boolean", "description": "Include a post-button JPEG screenshot. Default false.", "default": false],
+                        "wait_after_ms": ["type": "integer", "description": "Milliseconds to wait after button press (0..3000). Default 350.", "default": 350],
+                    ],
+                    "required": ["button"],
+                ],
+            ],
+            [
+                "name": "skydive_launch_app",
+                "description": "Directly launch any installed iOS app by bundle ID (e.g. 'com.tencent.xin', 'com.miHoYo.Yuanshen'), alias (e.g. 'wechat', 'settings', 'meituan', 'genshin'), Shortcut ('shortcut:<name>'), or URL ('url:<scheme>://...') without OpenAI or WDA.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "target": [
+                            "type": "string",
+                            "description": "Bundle ID, known alias, 'shortcut:<name>', or 'url:<url>'.",
+                        ],
+                        "auto_connect": ["type": "boolean", "description": "Automatically connect direct control if needed. Default true.", "default": true],
+                        "include_screenshot": ["type": "boolean", "description": "Include a post-launch JPEG screenshot. Default false.", "default": false],
+                        "wait_after_ms": ["type": "integer", "description": "Milliseconds to wait after launch (0..3000). Default 600.", "default": 600],
+                    ],
+                    "required": ["target"],
                 ],
             ],
         ]

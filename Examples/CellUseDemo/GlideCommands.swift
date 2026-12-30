@@ -43,8 +43,8 @@ struct GlideCursor {
         return result
     }
 
-    private static func hardwareButton(_ key: String) -> PhoneButton? {
-        switch key.lowercased() {
+    static func hardwareButton(_ key: String) -> PhoneButton? {
+        switch key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "home": return .home
         case "volume_up", "volumeup": return .volumeUp
         case "volume_down", "volumedown": return .volumeDown
@@ -55,8 +55,8 @@ struct GlideCursor {
         }
     }
 
-    private static func specialKey(_ key: String) -> PhoneKey? {
-        switch key.lowercased() {
+    static func specialKey(_ key: String) -> PhoneKey? {
+        switch key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "enter", "return": return .returnKey
         case "backspace", "delete", "forward_delete", "del": return .delete
         case "escape", "esc": return .escape
@@ -67,6 +67,23 @@ struct GlideCursor {
         case "left", "arrowleft", "arrow_left": return .leftArrow
         case "right", "arrowright", "arrow_right": return .rightArrow
         default: return nil
+        }
+    }
+
+    static func systemGesture(_ name: String) -> PhoneAction? {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "spotlight":
+            return .swipe(fromX: 0.5, fromY: 0.3, toX: 0.5, toY: 0.77, duration: 0.3)
+        case "app_switcher", "mission_control", "switcher":
+            return .swipe(fromX: 0.5, fromY: 0.98, toX: 0.5, toY: 0.55, duration: 0.45)
+        case "control_center":
+            return .swipe(fromX: 0.88, fromY: 0.02, toX: 0.88, toY: 0.35, duration: 0.3)
+        case "notification_center":
+            return .swipe(fromX: 0.5, fromY: 0.02, toX: 0.5, toY: 0.45, duration: 0.3)
+        case "back":
+            return .swipe(fromX: 0.02, fromY: 0.5, toX: 0.55, toY: 0.5, duration: 0.28)
+        default:
+            return nil
         }
     }
 
@@ -439,6 +456,8 @@ enum QuickLaunch: Equatable, Hashable, Sendable {
         "weather": "com.apple.weather",
         "wallet": "com.apple.Passbook",
         "music": "com.apple.Music",
+        "genshin": "com.miHoYo.Yuanshen",
+        "yuanshen": "com.miHoYo.Yuanshen",
     ]
 
     private static let functionKeys: [String: QuickLaunch] = [
@@ -490,6 +509,31 @@ enum QuickLaunch: Equatable, Hashable, Sendable {
               (command["count"] as? Int ?? 1) == 1,
               let key = command["key"] as? String else { return nil }
         return functionKeys[key.lowercased()]
+    }
+
+    static func parseDirectTarget(_ raw: String) -> Self? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("[[skydive:") {
+            return parse(["type": "computer.text", "text": trimmed])
+        }
+        let low = trimmed.lowercased()
+        if low.hasPrefix("shortcut:") {
+            let name = String(trimmed.dropFirst(9)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? nil : .shortcut(name)
+        }
+        if low.hasPrefix("url:") {
+            let rawURL = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: rawURL), url.scheme != nil else { return nil }
+            return .url(url)
+        }
+        if trimmed.contains("://"), let url = URL(string: trimmed), url.scheme != nil {
+            return .url(url)
+        }
+        if low == "routine" { return .shortcut(routineName) }
+        if let aliased = aliases[low] { return .bundle(aliased) }
+        if validBundleID(trimmed) { return .bundle(trimmed) }
+        return nil
     }
 
     func permitted(disabled: Bool) -> Bool {

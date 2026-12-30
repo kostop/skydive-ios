@@ -205,6 +205,8 @@ def _is_turn_off_call(obj: Any) -> tuple[bool, bool]:
     name, args = _inspect_switch_call(obj)
     if name == "skydive_stop_session":
         return True, False
+    if name == "skydive_direct_disconnect":
+        return True, bool(args.get("close_app", False))
     if name == "skydive_set_switch" and args.get("enabled") is False:
         return True, bool(args.get("close_app", False))
     return False, False
@@ -682,6 +684,8 @@ def _self_test() -> None:
     assert _is_turn_off_call({"method": "tools/call", "params": {"name": "skydive_set_switch", "arguments": {"enabled": False, "close_app": True}}}) == (True, True)
     assert _is_turn_off_call({"method": "tools/call", "params": {"name": "skydive_set_switch", "arguments": {"enabled": True}}}) == (False, False)
     assert _is_turn_off_call({"method": "tools/call", "params": {"name": "skydive_stop_session", "arguments": {}}}) == (True, False)
+    assert _is_turn_off_call({"method": "tools/call", "params": {"name": "skydive_direct_disconnect", "arguments": {}}}) == (True, False)
+    assert _is_turn_off_call({"method": "tools/call", "params": {"name": "skydive_direct_disconnect", "arguments": {"close_app": True}}}) == (True, True)
 
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, patch

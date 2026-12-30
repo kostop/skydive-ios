@@ -1,7 +1,12 @@
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 import CellUse
 import CellUseRuntime
 import CoreGraphics
 import Darwin
+import DeviceHubClient
+import DeviceHubCore
 import DeviceHubMedia
 import Foundation
 import ImageIO
@@ -13,6 +18,62 @@ import Security
 import UIKit
 #endif
 import UniformTypeIdentifiers
+
+#if canImport(AVFoundation)
+/// Silent `.playback` + `.mixWithOthers` audio loop that keeps Skydive alive in
+/// the background during WDA-free direct control mode without starting OpenAI
+/// WebRTC, without showing the orange mic indicator, and without interrupting
+/// other apps' audio, games, or the camera.
+@MainActor
+private final class DirectAudioKeepAlive {
+    private var engine: AVAudioEngine?
+    private var player: AVAudioPlayerNode?
+    private(set) var running = false
+
+    func start() {
+        guard !running else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100) else {
+                return
+            }
+            buffer.frameLength = 44_100
+            if let ch = buffer.floatChannelData?[0] {
+                for i in 0..<Int(buffer.frameLength) { ch[i] = 0 }
+            }
+            let engine = AVAudioEngine()
+            let player = AVAudioPlayerNode()
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            engine.mainMixerNode.outputVolume = 0
+            try engine.start()
+            player.scheduleBuffer(buffer, at: nil, options: .loops)
+            player.play()
+            self.engine = engine
+            self.player = player
+            self.running = true
+        } catch {
+            stop(deactivateSession: false)
+        }
+    }
+
+    func stop(deactivateSession: Bool = true) {
+        player?.stop()
+        engine?.stop()
+        player = nil
+        engine = nil
+        if running {
+            running = false
+            if deactivateSession {
+                try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            }
+        }
+    }
+}
+#endif
 
 /// Queue-isolated TCP/HTTP transport for the embedded Streamable HTTP MCP server.
 /// Keeps all `NWListener` / `NWConnection` state on a dedicated serial queue so
@@ -347,6 +408,8 @@ final class SkydiveMCPServer {
     private(set) var token: String
     private(set) var activePromptSummary = ""
     private(set) var detectedLANIP: String?
+    private(set) var directControlActive = false
+    private(set) var directInputs = 0
 
     @ObservationIgnored private let sessionID = UUID().uuidString.lowercased()
     @ObservationIgnored private var transport: MCPHTTPTransport?
@@ -355,6 +418,13 @@ final class SkydiveMCPServer {
     @ObservationIgnored private weak var live: GlideLive?
     @ObservationIgnored private var promptInFlight = false
     @ObservationIgnored private var startingSession = false
+    @ObservationIgnored private var directActionInFlight = false
+    @ObservationIgnored private var directIdleTask: Task<Void, Never>?
+    @ObservationIgnored private var directLastActivityAt: Double = 0
+    @ObservationIgnored private let directLauncher = PairedLauncher()
+    #if canImport(AVFoundation)
+    @ObservationIgnored private let directAudioKeepAlive = DirectAudioKeepAlive()
+    #endif
     @ObservationIgnored private var foregroundObservers: [NSObjectProtocol] = []
 
     init() {
@@ -542,7 +612,7 @@ final class SkydiveMCPServer {
         case "skydive_start_session":
             return await handleStartSession(args: args)
         case "skydive_stop_session":
-            return handleStopSession()
+            return await handleStopSession()
         case "skydive_pause":
             return handlePause()
         case "skydive_resume":
@@ -550,11 +620,27 @@ final class SkydiveMCPServer {
         case "skydive_get_replies":
             return handleGetReplies(args: args)
         case "skydive_screenshot":
-            return handleScreenshot(args: args)
+            return await handleScreenshot(args: args)
         case "skydive_system_screenshot":
             return await handleSystemScreenshot()
         case "skydive_send_prompt":
             return await handleSendPrompt(args: args)
+        case "skydive_direct_connect":
+            return await handleDirectConnect(args: args)
+        case "skydive_direct_disconnect":
+            return await handleDirectDisconnect()
+        case "skydive_tap":
+            return await handleTap(args: args)
+        case "skydive_swipe":
+            return await handleSwipe(args: args)
+        case "skydive_type":
+            return await handleType(args: args)
+        case "skydive_press_key":
+            return await handlePressKey(args: args)
+        case "skydive_press_button":
+            return await handlePressButton(args: args)
+        case "skydive_launch_app":
+            return await handleLaunchApp(args: args)
         default:
             return .text("Unknown tool: \(name)", isError: true)
         }
@@ -571,6 +657,7 @@ final class SkydiveMCPServer {
         if live.active {
             live.stop("Stopped via MCP switch.", .stopped)
         }
+        await stopDirectControl(releasePhone: true)
         return buildStatusResult()
     }
 
@@ -616,6 +703,8 @@ final class SkydiveMCPServer {
             "phoneReady": model.phoneReady,
             "inputReady": model.inputReady,
             "backgrounded": model.backgrounded,
+            "directControlActive": directControlActive,
+            "directInputs": directInputs,
             "sessionActive": live.active,
             "sessionConnected": live.connected,
             "sessionReady": live.sessionReady,
@@ -646,6 +735,14 @@ final class SkydiveMCPServer {
             "idleRemainingSeconds": live.idleRemainingSeconds.map { Int($0.rounded()) } ?? -1,
             "lastActivitySource": live.lastActivitySource,
         ]
+        if let frame = model.latestFrame, let geometry = frame.glideGeometry {
+            let displayed = geometry.displayedPixels
+            payload["screenOrientation"] = displayed.width > displayed.height ? "landscape" : "portrait"
+            payload["screenNativePixels"] = ["width": displayed.width, "height": displayed.height]
+            if let shot = ScreenFrameSizing.screenshot(pixelWidth: displayed.width, pixelHeight: displayed.height, explicitMaxWidth: nil) {
+                payload["screenDefaultScreenshotPixels"] = ["width": shot.width, "height": shot.height]
+            }
+        }
         if let status = account.lastHTTPStatus { payload["lastHTTPStatus"] = status }
         return jsonToolResult(payload)
     }
@@ -668,10 +765,13 @@ final class SkydiveMCPServer {
         }
     }
 
-    private func handleStopSession() -> MCPToolResult {
+    private func handleStopSession() async -> MCPToolResult {
         guard let live else { return .text("Skydive not ready.", isError: true) }
-        live.stop("Stopped via MCP.", .stopped)
-        return .text("Skydive session stopped.")
+        if live.active {
+            live.stop("Stopped via MCP.", .stopped)
+        }
+        await stopDirectControl(releasePhone: true)
+        return .text("Skydive session and direct control stopped.")
     }
 
     private func handlePause() -> MCPToolResult {
@@ -709,37 +809,576 @@ final class SkydiveMCPServer {
         return jsonToolResult(["count": items.count, "replies": items])
     }
 
-    private func handleScreenshot(args: MCPArguments) -> MCPToolResult {
+    private func handleScreenshot(args: MCPArguments) async -> MCPToolResult {
         guard let model else { return .text("Skydive not ready.", isError: true) }
         let explicitMaxWidth = args.int("max_width").map { max(360, min($0, 1920)) }
         let quality = max(0.3, min(args.double("quality") ?? 0.75, 0.95))
+        let autoConnect = args.bool("auto_connect") ?? false
+        if model.latestFrame == nil && autoConnect {
+            do {
+                _ = try await ensureDirectControl(autoConnect: true)
+            } catch {
+                return .text("Failed to connect direct control for screenshot: \(error.localizedDescription)", isError: true)
+            }
+        } else if directControlActive {
+            noteDirectActivity()
+        }
         guard let frame = model.latestFrame else {
-            return .text("No live screen frame available. Call skydive_start_session first (or start a session in Skydive).", isError: true)
+            return .text("No live screen frame available. Call skydive_direct_connect (WDA-free, no OpenAI) or skydive_start_session first, or pass auto_connect=true.", isError: true)
         }
         guard let encoded = encodeJPEG(frame.image, maxWidth: explicitMaxWidth, quality: quality) else {
             return .text("Failed to encode screenshot JPEG.", isError: true)
         }
         let ageMs = Int(max(0, -frame.metadata.receivedAt.timeIntervalSinceNow) * 1000)
+        let orientationLabel = frame.image.width > frame.image.height ? "landscape" : "portrait"
         return MCPToolResult(content: [
-            .text("Screenshot \(encoded.width)x\(encoded.height) JPEG (frame age \(ageMs) ms)."),
+            .text("Screenshot \(encoded.width)x\(encoded.height) JPEG (native \(frame.image.width)x\(frame.image.height), \(orientationLabel), frame age \(ageMs) ms)."),
             .image(base64: encoded.base64, mimeType: "image/jpeg"),
         ])
     }
 
     private func handleSystemScreenshot() async -> MCPToolResult {
         guard let model, let live else { return .text("Skydive not ready.", isError: true) }
-        if live.paused {
+        if live.active && live.paused {
             return .text("Skydive session is paused. Call skydive_resume before taking a system screenshot.", isError: true)
         }
-        guard live.active, live.streaming, live.sessionReady, model.inputReady, let device = model.session else {
-            return .text("No active input-ready Skydive session. Call skydive_start_session first.", isError: true)
+        let liveReady = live.active && live.streaming && live.sessionReady
+        guard (liveReady || directControlActive), model.inputReady, let device = model.session else {
+            return .text("No active input-ready Skydive session or direct control connection. Call skydive_direct_connect or skydive_start_session first.", isError: true)
         }
-        live.noteUserActivity(source: "mcp")
+        if live.active {
+            live.noteUserActivity(source: "mcp")
+        } else {
+            noteDirectActivity()
+        }
         do {
             try await device.command(.buttonTap(.screenshot))
+            if !live.active { directInputs += 1 }
             return .text("iOS system screenshot command queued via IndigoHID (Side + Volume Up). iOS saves the screenshot to Photos asynchronously; check Photos or call skydive_screenshot to verify.")
         } catch {
             return .text("Could not deliver the iOS system screenshot command.", isError: true)
+        }
+    }
+
+    // MARK: - WDA-Free Direct Control (No OpenAI Session Required)
+
+    private func noteDirectActivity() {
+        directLastActivityAt = ProcessInfo.processInfo.systemUptime
+        guard directControlActive else { return }
+        startDirectIdleWatchdogIfNeeded()
+    }
+
+    private func startDirectIdleWatchdogIfNeeded() {
+        guard directIdleTask == nil else { return }
+        directIdleTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard let self, self.directControlActive else { return }
+                if self.live?.active == true { continue }
+                let timeout = self.live?.idleSleepSeconds ?? GlideLive.loadIdleSleepSeconds()
+                if timeout > 0 {
+                    let idle = ProcessInfo.processInfo.systemUptime - self.directLastActivityAt
+                    if idle >= timeout && !self.directActionInFlight {
+                        await self.stopDirectControl(releasePhone: true)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopDirectControl(releasePhone: Bool) async {
+        directIdleTask?.cancel()
+        directIdleTask = nil
+        directLauncher.cancelLaunch()
+        #if canImport(AVFoundation)
+        directAudioKeepAlive.stop(deactivateSession: releasePhone && live?.active != true)
+        #endif
+        directControlActive = false
+        if releasePhone && live?.active != true {
+            SkydiveKeyboardBridge.shared.setSessionActive(false)
+            if let model, !model.closing, model.hasSession || model.connecting || model.discoveryActive {
+                await model.stop()
+            }
+        }
+    }
+
+    private func ensureDirectControl(autoConnect: Bool) async throws -> (model: ProbeModel, device: DeviceSession, geometry: GlideScreenGeometry) {
+        guard let model, let live else {
+            throw GlideError("Skydive controllers not attached yet.")
+        }
+        if live.active {
+            if live.paused {
+                throw GlideError("Skydive session is paused. Call skydive_resume first.")
+            }
+            guard live.streaming, live.sessionReady, model.inputReady,
+                  let device = model.session, let geometry = model.latestFrame?.glideGeometry else {
+                throw GlideError("Active Skydive session is not input-ready yet. Check skydive_status.")
+            }
+            live.noteUserActivity(source: "mcp")
+            return (model, device, geometry)
+        }
+
+        let hasFreshSession = model.session != nil && !model.closing && model.inputReady &&
+            model.latestFrame.map { frame in
+                frame.glideGeometry != nil && (0...2.0).contains(-frame.metadata.receivedAt.timeIntervalSinceNow)
+            } == true
+
+        if !hasFreshSession {
+            guard autoConnect else {
+                throw GlideError("Direct control is not connected. Call skydive_direct_connect first (or pass auto_connect=true).")
+            }
+            guard !startingSession else {
+                throw GlideError("Skydive is already connecting phone control. Wait a moment and retry.")
+            }
+            if model.backgrounded && model.session == nil {
+                throw GlideError("Open Skydive on the iPhone (or wake it over USB) before connecting direct phone control.")
+            }
+            startingSession = true
+            defer { startingSession = false }
+            let initialDeviceSessionID = model.deviceSessionID
+            do {
+                do { try await model.restorePhone() }
+                catch {
+                    try Task.checkCancellation()
+                    throw GlideError("Could not connect to iPhone control (ensure LocalDevVPN is connected and iPhone is unlocked).")
+                }
+                let inputDeadline = ContinuousClock.now.advanced(by: .seconds(4))
+                while (!model.inputReady || model.latestFrame?.glideGeometry == nil) && ContinuousClock.now < inputDeadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                try Task.checkCancellation()
+                guard model.inputReady, model.session != nil, model.latestFrame?.glideGeometry != nil else {
+                    throw GlideError("iPhone screen or touch control is not ready. Make sure the iPhone is unlocked and LocalDevVPN is connected.")
+                }
+            } catch {
+                let acquired = model.deviceSessionID != nil && model.deviceSessionID != initialDeviceSessionID
+                if acquired && !live.active && !model.closing {
+                    await model.stop()
+                }
+                throw error
+            }
+        }
+
+        guard let device = model.session, let geometry = model.latestFrame?.glideGeometry else {
+            throw GlideError("iPhone control session is unavailable.")
+        }
+        directControlActive = true
+        #if canImport(AVFoundation)
+        directAudioKeepAlive.start()
+        #endif
+        SkydiveKeyboardBridge.shared.rebindIfNeeded()
+        SkydiveKeyboardBridge.shared.setSessionActive(true)
+        noteDirectActivity()
+        return (model, device, geometry)
+    }
+
+    private func deliverDirectEvent(
+        _ event: PhoneInputEvent,
+        geometry: GlideScreenGeometry,
+        to device: DeviceSession
+    ) async throws {
+        switch event {
+        case .tap, .touch:
+            try await device.command(geometry.command(for: event))
+        default:
+            try await CellUseRuntime.deliver(
+                event,
+                width: geometry.nativePixels.width,
+                height: geometry.nativePixels.height,
+                to: device,
+                maxTotalDuration: .seconds(18)
+            )
+        }
+    }
+
+    private func screenMetadata(for frame: RemoteDisplayFrame?) -> [String: Any] {
+        guard let frame, let geometry = frame.glideGeometry else { return [:] }
+        let displayed = geometry.displayedPixels
+        let shot = ScreenFrameSizing.screenshot(pixelWidth: displayed.width, pixelHeight: displayed.height, explicitMaxWidth: nil)
+        var info: [String: Any] = [
+            "orientation": displayed.width > displayed.height ? "landscape" : "portrait",
+            "native_pixels": ["width": displayed.width, "height": displayed.height],
+        ]
+        if let shot {
+            info["screenshot_pixels"] = ["width": shot.width, "height": shot.height]
+        }
+        return info
+    }
+
+    private func directActionResult(
+        _ payload: [String: Any],
+        model: ProbeModel,
+        includeScreenshot: Bool
+    ) -> MCPToolResult {
+        var merged = payload
+        merged["ok"] = true
+        merged["direct_control_active"] = directControlActive
+        merged["direct_inputs"] = directInputs
+        for (k, v) in screenMetadata(for: model.latestFrame) {
+            merged[k] = v
+        }
+        var content: [MCPContent] = [.text(encodeJSONString(merged))]
+        if includeScreenshot, let frame = model.latestFrame,
+           let encoded = encodeJPEG(frame.image, maxWidth: nil, quality: 0.75) {
+            content.append(.image(base64: encoded.base64, mimeType: "image/jpeg"))
+        }
+        return MCPToolResult(content: content, isError: false)
+    }
+
+    private func runDirectAction(
+        _ action: PhoneAction,
+        label: String,
+        details: [String: Any],
+        settleVertical: Bool = false,
+        autoConnect: Bool,
+        waitAfterMs: Int,
+        includeScreenshot: Bool
+    ) async -> MCPToolResult {
+        guard !directActionInFlight else {
+            return .text("Another direct control action is already running. Wait for it to finish.", isError: true)
+        }
+        if live?.active == true && live?.actionInFlight == true {
+            return .text("An OpenAI live action is currently executing. Wait for it to finish before calling a direct action.", isError: true)
+        }
+        do {
+            let (model, device, geometry) = try await ensureDirectControl(autoConnect: autoConnect)
+            directActionInFlight = true
+            defer { directActionInFlight = false }
+            try await PhoneInputDelivery.deliver(
+                action,
+                settleVertical: settleVertical,
+                contextIsValid: { [weak self] in
+                    guard let self else { return false }
+                    let livePaused = (self.live?.active == true) && (self.live?.paused == true)
+                    return model.inputReady && model.session?.id == device.id && !livePaused
+                },
+                send: { [weak self] event in
+                    guard let self else { throw PhoneInputDelivery.Failure.contextChanged }
+                    try await self.deliverDirectEvent(event, geometry: geometry, to: device)
+                }
+            )
+            directInputs += 1
+            if live?.active == true { live?.noteUserActivity(source: "mcp") } else { noteDirectActivity() }
+            let clampedWait = max(0, min(waitAfterMs, 3000))
+            if clampedWait > 0 {
+                try? await Task.sleep(for: .milliseconds(clampedWait))
+            }
+            var summary = details
+            summary["action"] = label
+            return directActionResult(summary, model: model, includeScreenshot: includeScreenshot)
+        } catch {
+            return .text("Direct \(label) failed: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func normalizeDirectPoint(
+        x: Double,
+        y: Double,
+        args: MCPArguments,
+        geometry: GlideScreenGeometry
+    ) -> (x: Double, y: Double)? {
+        let rawSpace = (args.string("space") ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let space = MCPDirectCoordinates.Space(rawValue: rawSpace) else { return nil }
+        let displayed = geometry.displayedPixels
+        let shot = ScreenFrameSizing.screenshot(
+            pixelWidth: displayed.width,
+            pixelHeight: displayed.height,
+            explicitMaxWidth: nil
+        ) ?? ScreenFrameSizing.Dimensions(width: displayed.width, height: displayed.height)
+        return MCPDirectCoordinates.normalize(
+            x: x,
+            y: y,
+            space: space,
+            screenshotWidth: shot.width,
+            screenshotHeight: shot.height,
+            nativeWidth: displayed.width,
+            nativeHeight: displayed.height,
+            imageWidth: args.int("image_width"),
+            imageHeight: args.int("image_height")
+        )
+    }
+
+    private func handleDirectConnect(args: MCPArguments) async -> MCPToolResult {
+        do {
+            let (model, _, _) = try await ensureDirectControl(autoConnect: true)
+            let includeScreenshot = args.bool("include_screenshot") ?? false
+            return directActionResult(
+                [
+                    "connected": true,
+                    "openai_session_active": live?.active == true,
+                    "keyboard_bridge_connected": SkydiveKeyboardBridge.shared.isConnected,
+                ],
+                model: model,
+                includeScreenshot: includeScreenshot
+            )
+        } catch {
+            return .text("Failed to connect direct phone control: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func handleDirectDisconnect() async -> MCPToolResult {
+        if let live, live.active {
+            live.stop("Stopped via MCP direct disconnect.", .stopped)
+        }
+        await stopDirectControl(releasePhone: true)
+        return jsonToolResult([
+            "ok": true,
+            "direct_control_active": false,
+            "session_active": live?.active == true,
+        ])
+    }
+
+    private func handleTap(args: MCPArguments) async -> MCPToolResult {
+        guard let rawX = args.double("x"), let rawY = args.double("y") else {
+            return .text("Missing required numeric 'x' and 'y' arguments.", isError: true)
+        }
+        let autoConnect = args.bool("auto_connect") ?? true
+        let includeScreenshot = args.bool("include_screenshot") ?? false
+        let waitAfterMs = args.int("wait_after_ms") ?? 250
+        let count = max(1, min(args.int("count") ?? 1, 5))
+        let duration = args.double("duration")
+
+        let geometry: GlideScreenGeometry
+        do {
+            (_, _, geometry) = try await ensureDirectControl(autoConnect: autoConnect)
+        } catch {
+            return .text("Direct tap failed: \(error.localizedDescription)", isError: true)
+        }
+        guard let norm = normalizeDirectPoint(x: rawX, y: rawY, args: args, geometry: geometry) else {
+            return .text("Coordinates (\(rawX), \(rawY)) are out of bounds or 'space' is invalid.", isError: true)
+        }
+
+        let action: PhoneAction
+        let label: String
+        var details: [String: Any] = ["x": norm.x, "y": norm.y]
+        if let duration, duration > 0 {
+            let clampedDuration = max(0.05, min(duration, 5.0))
+            action = .longPress(x: norm.x, y: norm.y, duration: clampedDuration)
+            label = "long_press"
+            details["duration"] = clampedDuration
+        } else if count > 1 {
+            action = .multiTap(x: norm.x, y: norm.y, count: count)
+            label = "multi_tap"
+            details["count"] = count
+        } else {
+            action = .tap(x: norm.x, y: norm.y)
+            label = "tap"
+        }
+        return await runDirectAction(
+            action,
+            label: label,
+            details: details,
+            autoConnect: autoConnect,
+            waitAfterMs: waitAfterMs,
+            includeScreenshot: includeScreenshot
+        )
+    }
+
+    private func handleSwipe(args: MCPArguments) async -> MCPToolResult {
+        let autoConnect = args.bool("auto_connect") ?? true
+        let includeScreenshot = args.bool("include_screenshot") ?? false
+        let waitAfterMs = args.int("wait_after_ms") ?? 350
+        let duration = max(0.05, min(args.double("duration") ?? 0.30, 5.0))
+
+        let geometry: GlideScreenGeometry
+        do {
+            (_, _, geometry) = try await ensureDirectControl(autoConnect: autoConnect)
+        } catch {
+            return .text("Direct swipe failed: \(error.localizedDescription)", isError: true)
+        }
+
+        let fromX: Double
+        let fromY: Double
+        let toX: Double
+        let toY: Double
+        var details: [String: Any] = ["duration": duration]
+
+        if let direction = args.string("direction"), !direction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let endpoints = MCPDirectCoordinates.directionalSwipe(direction: direction, distance: args.string("distance")) else {
+                return .text("Invalid 'direction' or 'distance' for skydive_swipe.", isError: true)
+            }
+            fromX = endpoints.fromX
+            fromY = endpoints.fromY
+            toX = endpoints.toX
+            toY = endpoints.toY
+            details["direction"] = direction.lowercased()
+            details["distance"] = (args.string("distance") ?? "medium").lowercased()
+        } else if let fx = args.double("from_x"), let fy = args.double("from_y"),
+                  let tx = args.double("to_x"), let ty = args.double("to_y") {
+            guard let start = normalizeDirectPoint(x: fx, y: fy, args: args, geometry: geometry),
+                  let end = normalizeDirectPoint(x: tx, y: ty, args: args, geometry: geometry) else {
+                return .text("Swipe coordinates are out of bounds or 'space' is invalid.", isError: true)
+            }
+            guard start.x != end.x || start.y != end.y else {
+                return .text("Swipe start and end coordinates must differ.", isError: true)
+            }
+            fromX = start.x
+            fromY = start.y
+            toX = end.x
+            toY = end.y
+        } else {
+            return .text("Provide either 'direction' ('up'/'down'/'left'/'right') or explicit 'from_x', 'from_y', 'to_x', 'to_y'.", isError: true)
+        }
+
+        details["from"] = ["x": fromX, "y": fromY]
+        details["to"] = ["x": toX, "y": toY]
+        let action = PhoneAction.swipe(fromX: fromX, fromY: fromY, toX: toX, toY: toY, duration: duration)
+        return await runDirectAction(
+            action,
+            label: "swipe",
+            details: details,
+            settleVertical: true,
+            autoConnect: autoConnect,
+            waitAfterMs: waitAfterMs,
+            includeScreenshot: includeScreenshot
+        )
+    }
+
+    private func handleType(args: MCPArguments) async -> MCPToolResult {
+        guard let text = args.string("text"), !text.isEmpty else {
+            return .text("Missing required non-empty 'text' argument.", isError: true)
+        }
+        guard text.utf8.count <= 32768 else {
+            return .text("Text exceeds 32768 UTF-8 bytes limit.", isError: true)
+        }
+        let submit = args.bool("submit") ?? false
+        let autoConnect = args.bool("auto_connect") ?? true
+        let includeScreenshot = args.bool("include_screenshot") ?? false
+        let waitAfterMs = args.int("wait_after_ms") ?? 250
+
+        let typeResult = await runDirectAction(
+            .typeText(text),
+            label: "type",
+            details: ["length": text.count, "submit": submit],
+            autoConnect: autoConnect,
+            waitAfterMs: submit ? 80 : waitAfterMs,
+            includeScreenshot: !submit && includeScreenshot
+        )
+        if typeResult.isError || !submit {
+            return typeResult
+        }
+        return await runDirectAction(
+            .key(.returnKey, modifiers: [], count: 1),
+            label: "type_and_submit",
+            details: ["length": text.count, "submit": true],
+            autoConnect: autoConnect,
+            waitAfterMs: waitAfterMs,
+            includeScreenshot: includeScreenshot
+        )
+    }
+
+    private func handlePressKey(args: MCPArguments) async -> MCPToolResult {
+        guard let rawKey = args.string("key"), !rawKey.isEmpty else {
+            return .text("Missing required 'key' argument.", isError: true)
+        }
+        let rawMods = args.stringArray("modifiers") ?? []
+        var mods: PhoneKeyModifiers = []
+        for token in rawMods {
+            guard let parsed = GlideCursor.parseModifier(token) else {
+                return .text("Unknown modifier '\(token)'. Use cmd, ctrl, option, or shift.", isError: true)
+            }
+            mods.insert(parsed)
+        }
+        let count = max(1, min(args.int("count") ?? 1, 50))
+        let autoConnect = args.bool("auto_connect") ?? true
+        let includeScreenshot = args.bool("include_screenshot") ?? false
+        let waitAfterMs = args.int("wait_after_ms") ?? 200
+
+        let action: PhoneAction
+        if let special = GlideCursor.specialKey(rawKey) {
+            action = .key(special, modifiers: mods, count: count)
+        } else if rawKey.utf8.count == 1, (32...126).contains(rawKey.utf8.first ?? 0) {
+            if !mods.isEmpty {
+                action = .shortcut(rawKey, modifiers: mods)
+            } else {
+                let repeated = count > 1 ? String(repeating: rawKey, count: count) : rawKey
+                action = .typeText(repeated)
+            }
+        } else {
+            return .text("Unsupported key '\(rawKey)'. Use enter/backspace/tab/escape/space/up/down/left/right or a single printable ASCII character.", isError: true)
+        }
+
+        return await runDirectAction(
+            action,
+            label: "press_key",
+            details: ["key": rawKey, "modifiers": rawMods, "count": count],
+            autoConnect: autoConnect,
+            waitAfterMs: waitAfterMs,
+            includeScreenshot: includeScreenshot
+        )
+    }
+
+    private func handlePressButton(args: MCPArguments) async -> MCPToolResult {
+        guard let rawButton = args.string("button")?.trimmingCharacters(in: .whitespacesAndNewlines), !rawButton.isEmpty else {
+            return .text("Missing required 'button' argument.", isError: true)
+        }
+        let autoConnect = args.bool("auto_connect") ?? true
+        let includeScreenshot = args.bool("include_screenshot") ?? false
+        let waitAfterMs = args.int("wait_after_ms") ?? 350
+
+        let action: PhoneAction
+        if let hw = GlideCursor.hardwareButton(rawButton) {
+            action = .button(hw)
+        } else if let gesture = GlideCursor.systemGesture(rawButton) {
+            action = gesture
+        } else {
+            return .text("Unknown button '\(rawButton)'. Supported: home, volume_up, volume_down, mute, siri, screenshot, spotlight, app_switcher, control_center, notification_center, back.", isError: true)
+        }
+
+        return await runDirectAction(
+            action,
+            label: "press_button",
+            details: ["button": rawButton.lowercased()],
+            autoConnect: autoConnect,
+            waitAfterMs: waitAfterMs,
+            includeScreenshot: includeScreenshot
+        )
+    }
+
+    private func handleLaunchApp(args: MCPArguments) async -> MCPToolResult {
+        guard let rawTarget = args.string("target")?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty else {
+            return .text("Missing required 'target' argument.", isError: true)
+        }
+        guard let launch = QuickLaunch.parseDirectTarget(rawTarget) else {
+            return .text("Could not parse launch target '\(rawTarget)'. Supply a bundle ID (e.g. com.tencent.xin), alias (e.g. wechat, settings, genshin), 'shortcut:<name>', or 'url:<scheme>://...'.", isError: true)
+        }
+        guard !directActionInFlight else {
+            return .text("Another direct control action is already running. Wait for it to finish.", isError: true)
+        }
+        if live?.active == true && live?.actionInFlight == true {
+            return .text("An OpenAI live action is currently executing. Wait for it to finish before launching an app.", isError: true)
+        }
+        let autoConnect = args.bool("auto_connect") ?? true
+        let includeScreenshot = args.bool("include_screenshot") ?? false
+        let waitAfterMs = max(0, min(args.int("wait_after_ms") ?? 600, 3000))
+
+        do {
+            let (model, device, _) = try await ensureDirectControl(autoConnect: autoConnect)
+            directActionInFlight = true
+            defer { directActionInFlight = false }
+            let (opened, path) = try await directLauncher.openApp(launch) {
+                model.session?.id == device.id
+            }
+            guard opened else {
+                return .text("Could not launch '\(rawTarget)' (path: \(path.rawValue)). Check the bundle ID or ensure the iPhone is unlocked.", isError: true)
+            }
+            directInputs += 1
+            if live?.active == true { live?.noteUserActivity(source: "mcp") } else { noteDirectActivity() }
+            if waitAfterMs > 0 {
+                try? await Task.sleep(for: .milliseconds(waitAfterMs))
+            }
+            return directActionResult(
+                [
+                    "action": "launch_app",
+                    "target": rawTarget,
+                    "path": path.rawValue,
+                ],
+                model: model,
+                includeScreenshot: includeScreenshot
+            )
+        } catch {
+            return .text("Direct launch_app failed: \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -923,6 +1562,9 @@ final class SkydiveMCPServer {
                 }
                 let conversationID = newConversation ? nil : memory.prepareConversation(accountKey: accountKey, forceNew: false)
                 if live.active { live.stop(keepPhoneControl: true) }
+                if directControlActive {
+                    await stopDirectControl(releasePhone: false)
+                }
                 guard live.start(model, account, meter: meter, tappedAt: tap, conversationID: conversationID,
                                  pendingNewConversation: newConversation,
                                  muteMic: muteMic, initialPrompt: initialPrompt, allowBackground: true) else {
