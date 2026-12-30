@@ -175,11 +175,19 @@ Return to Skydive and tap **Done** when the screen and touch checks finish. Futu
 </details>
 
 <details>
-<summary><strong>Cellular connections / 蜂窝网络</strong></summary>
+<summary><strong>Cellular connections (5G without Wi-Fi) / 纯蜂窝无 Wi-Fi 启动</strong></summary>
 
-After pairing, keep the loopback VPN and cellular data enabled and use **Start session** as usual. The local control connection uses the VPN; the live session still needs internet access. Check the VPN's local route and saved pairing if verification fails. This does not expose the MCP listener over cellular.
+iOS rejects new inbound connections to the local RemotePairing port (`49152`) whenever the VPN tunnel is delegated to an active cellular interface (`no cellular`). Once the local session is established offline, restoring 5G keeps phone control alive and allows the OpenAI live session to run over cellular without Wi-Fi.
 
-完成配对后，保持本地回环 VPN 和蜂窝数据开启，直接点「开始会话」。本机控制通过 VPN 回环连接，实时会话仍需要联网。若配对验证失败，请检查 VPN 的本地回环路由和已保存的配对。这不会把 MCP 监听端口开放到蜂窝网络。
+To automate this with zero extra UI, create a one-tap iOS **Shortcut** (add it to your Home Screen, Action Button, or Siri):
+1. **Get Network Details** → Wi-Fi → **Network Name**.
+2. **If** Network Name has any value → **Start Skydive**.
+3. **Otherwise**: **Set Cellular Data** Off → **Start Skydive** (returns as soon as local control connects) → **Set Cellular Data** On. Skydive automatically waits up to 20 seconds for 5G to return, then starts the live session.
+
+iOS 内核会拒绝通过“底层走蜂窝网络”的 VPN 网卡建立新的本机 RemotePairing（`49152` 端口）连接；但只要在无蜂窝的 1～2 秒内建好本机隧道，随后立刻打开 5G 蜂窝数据即可全程无 Wi-Fi 正常控屏并与 OpenAI 交互。建议在 iPhone「快捷指令」中建一条一键快捷指令放桌面：
+1. **获取网络详细信息** → 无线局域网 → **网络名称**；
+2. **如果**「网络名称」有值 → 运行 **Start Skydive**；
+3. **否则**：**设定蜂窝数据**为「关闭」→ 运行 **Start Skydive**（本机连上后立即返回）→ **设定蜂窝数据**为「打开」。Skydive 会在后台自动等待 5G 恢复（最多 20 秒）并自动进入实时会话。
 
 </details>
 

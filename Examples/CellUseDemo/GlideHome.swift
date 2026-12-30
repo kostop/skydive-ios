@@ -100,10 +100,14 @@ struct GlideHome: View {
     private func handleShortcut() {
         guard phase == .active, SkydiveLaunch.shared.consume() else { return }
         guard !live.active, reconnect == nil, !account.busy, !setup, !authorize,
-              !share, !inbox.presented, !showingConversations, page == nil else { return }
+              !share, !inbox.presented, !showingConversations, page == nil else {
+            SkydiveLaunch.shared.resolveLocalReady()
+            return
+        }
         if settings {
             settings = false
             problem = String(localized:"Settings closed. Tap Start session when you’re ready.", bundle: language.bundle(in: .main), locale: language.locale)
+            SkydiveLaunch.shared.resolveLocalReady()
             return
         }
         account.restoreIfNeeded()
@@ -111,14 +115,25 @@ struct GlideHome: View {
     }
 
     private func beginSharing() {
-        if !account.signedIn { usingCode = false; authorize = true }
-        else if !canStart { setup = true }
-        else if shareConsent { startSession() }
-        else { share = true }
+        if !account.signedIn {
+            SkydiveLaunch.shared.resolveLocalReady()
+            usingCode = false; authorize = true
+        } else if !canStart {
+            SkydiveLaunch.shared.resolveLocalReady()
+            setup = true
+        } else if shareConsent {
+            startSession()
+        } else {
+            SkydiveLaunch.shared.resolveLocalReady()
+            share = true
+        }
     }
 
     private func startSession() {
-        guard reconnect == nil, !live.active, let accountIdentity = account.sessionIdentity else { return }
+        guard reconnect == nil, !live.active, let accountIdentity = account.sessionIdentity else {
+            SkydiveLaunch.shared.resolveLocalReady()
+            return
+        }
         problem = ""
         let tap = ProcessInfo.processInfo.systemUptime
         let accountKey = accountIdentity.contextScopeKey
@@ -126,20 +141,29 @@ struct GlideHome: View {
         let initialConversationID = memory.activeConversationID
         let initialDeviceSessionID = model.deviceSessionID
         reconnect = Task { @MainActor in
-            defer { reconnect = nil }
+            defer {
+                SkydiveLaunch.shared.resolveLocalReady()
+                reconnect = nil
+            }
             do {
                 guard !Task.isCancelled else { return }
-                let meter = Task { await account.usage() }
-                do { try await model.restorePhone() }
-                catch { meter.cancel(); throw error }
+                try await model.restorePhone()
+                // Signal StartSkydiveIntent immediately so a cellular Shortcut can
+                // turn mobile data back on while we keep the local tunnel open.
+                SkydiveLaunch.shared.resolveLocalReady()
                 let acquiredDeviceSession = model.deviceSessionID != nil && model.deviceSessionID != initialDeviceSessionID
-                guard !Task.isCancelled, phase == .active, !model.backgrounded,
+                let online = await SkydiveLaunch.waitForInternet(timeout: .seconds(20))
+                guard online else {
+                    if acquiredDeviceSession && !live.active && !model.closing { await model.stop() }
+                    throw GlideReconnectError.network
+                }
+                guard !Task.isCancelled, phase != .background, !model.backgrounded,
                       account.sessionIdentity == accountIdentity, !live.active,
                       memory.activeConversationID == initialConversationID else {
-                    meter.cancel()
                     if acquiredDeviceSession && !live.active && !model.closing { await model.stop() }
                     return
                 }
+                let meter = Task { await account.usage() }
                 let conversationID = memory.prepareConversation(accountKey:accountKey)
                 if !live.start(model,account,meter:meter,tappedAt:tap,conversationID:conversationID) {
                     meter.cancel()
