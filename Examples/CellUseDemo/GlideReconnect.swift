@@ -10,7 +10,7 @@ enum GlideReconnectError: Error {
 @MainActor extension ProbeModel {
     var readyToStream: Bool {
         guard phoneReady, let frame = latestFrame else { return false }
-        return (0...1.5).contains(-frame.metadata.receivedAt.timeIntervalSinceNow)
+        return (0...4.0).contains(-frame.metadata.receivedAt.timeIntervalSinceNow)
     }
 
     // Called only following an explicit Start. Never start pairing here.

@@ -1,6 +1,5 @@
 import AppIntents
 import Foundation
-import Network
 import Observation
 
 // Handoff survives a cold launch in memory only. Never start sharing later
@@ -46,92 +45,36 @@ import Observation
         }
     }
 
-    /// Waits for either Wi-Fi or Cellular internet to become satisfied.
-    /// Returns immediately (~1 ms) when already online; when launched offline by
-    /// a cellular-toggle Shortcut, waits up to `timeout` for mobile data to return.
+    /// Waits until outbound HTTPS to ChatGPT actually succeeds through the
+    /// active route (Wi-Fi, 5G, or a system VPN like Clash Mi where
+    /// `NWPathMonitor(requiredInterfaceType: .cellular)` stays unsatisfied).
     static func waitForInternet(timeout: Duration = .seconds(20)) async -> Bool {
-        await InternetWaiter().wait(timeout: timeout)
-    }
-}
-
-@MainActor
-private final class InternetWaiter {
-    private let wifi = NWPathMonitor(requiredInterfaceType: .wifi)
-    private let cellular = NWPathMonitor(requiredInterfaceType: .cellular)
-    private var continuation: CheckedContinuation<Bool, Never>?
-    private var timer: Task<Void, Never>?
-    private var sawOffline = false
-    private var settling = false
-    private var wifiReported = false
-    private var cellularReported = false
-    private var wifiOnline = false
-    private var cellularOnline = false
-
-    func wait(timeout: Duration) async -> Bool {
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
-                self.continuation = cont
-                self.wifi.pathUpdateHandler = { [weak self] path in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        self.wifiReported = true
-                        self.wifiOnline = path.status == .satisfied && path.usesInterfaceType(.wifi)
-                        self.evaluate()
-                    }
-                }
-                self.cellular.pathUpdateHandler = { [weak self] path in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        self.cellularReported = true
-                        self.cellularOnline = path.status == .satisfied && path.usesInterfaceType(.cellular)
-                        self.evaluate()
-                    }
-                }
-                self.wifi.start(queue: .main)
-                self.cellular.start(queue: .main)
-                self.timer = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: timeout)
-                    self?.finish(false)
-                }
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.finish(false)
-            }
-        }
-    }
-
-    private func evaluate() {
-        guard !settling else { return }
-        if wifiOnline || cellularOnline {
-            if sawOffline {
-                settling = true
-                timer?.cancel()
-                wifi.cancel()
-                cellular.cancel()
-                timer = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(600))
-                    self?.finish(true)
-                }
+        let probeURL = URL(string: "https://chatgpt.com/robots.txt")!
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while ContinuousClock.now < deadline && !Task.isCancelled {
+            let config = URLSessionConfiguration.ephemeral
+            config.waitsForConnectivity = false
+            config.timeoutIntervalForRequest = 2.5
+            config.timeoutIntervalForResource = 3.0
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let session = URLSession(configuration: config)
+            var request = URLRequest(url: probeURL)
+            request.httpMethod = "HEAD"
+            request.timeoutInterval = 2.5
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let ok: Bool
+            if let (_, response) = try? await session.data(for: request),
+               response is HTTPURLResponse {
+                ok = true
             } else {
-                finish(true)
+                ok = false
             }
-            return
+            session.invalidateAndCancel()
+            if ok { return true }
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { break }
+            try? await Task.sleep(for: .milliseconds(400))
         }
-        if wifiReported && cellularReported {
-            sawOffline = true
-        }
-    }
-
-    private func finish(_ result: Bool) {
-        timer?.cancel()
-        timer = nil
-        wifi.cancel()
-        cellular.cancel()
-        if let cont = continuation {
-            continuation = nil
-            cont.resume(returning: result)
-        }
+        return false
     }
 }
 
