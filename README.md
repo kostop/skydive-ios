@@ -21,12 +21,14 @@
 >    - Starting a live session streams your **entire iPhone screen** (screenshots/video frames) and **microphone audio** directly to **OpenAI / ChatGPT** (and vision-mode experiments send full screenshots and commands to the configured OpenAI API endpoint).
 >    - Screen frames and audio can expose **chats, SMS, photos, contacts, notifications, account details, verification codes (OTP), locations, and payment information**.
 >    - **HTTPS / WebRTC transport encryption does NOT hide this data** from OpenAI or any external model provider / cloud service you connect to.
+>    - Screenshots, recordings, previews, accessibility trees, OCR and task context may also reach enabled MCP clients, their cloud hosts and external model providers. Redaction is incomplete. Keep secrets out of chat, logs and Git; `.private/` is local only.
 > 2. **Elevated Action Risks in This Modified Build（本改版移除了客户端安全拦截，风险显著提高）**
->    - Compared with upstream `JuanQuenga/skydive-ios`, this modified build **disables client-side `computer.safety.*` blocking**, **auto-approves `computer.confirm` prompts**, removes tap edge margins, removes 3-action caps and pre-start confirmation prompts, enables IME-free direct Unicode/Chinese/Emoji keyboard injection (`SkydiveKeyboard.appex`) and multiline/Return/Tab/hotkey input, allows launching arbitrary iOS bundle IDs, URLs, and Shortcuts, and adds an opt-in **embedded MCP Server** (`Settings → MCP Server`, disabled and loopback-only by default, Bearer-token protected). If you enable LAN MCP access, any client on that network holding the Bearer token can trigger autonomous phone actions, read replies, and capture screenshots over plain HTTP on the local network.
+>    - Compared with upstream `JuanQuenga/skydive-ios`, this modified build **disables client-side `computer.safety.*` blocking**, **auto-approves `computer.confirm` prompts**, removes tap edge margins, removes 3-action caps and pre-start confirmation prompts, enables IME-free direct Unicode/Chinese/Emoji keyboard injection (`SkydiveKeyboard.appex`) and multiline/Return/Tab/hotkey input, allows launching arbitrary iOS bundle IDs, URLs, and Shortcuts, and includes an **embedded MCP Server** (`Settings → MCP Server`, enabled on loopback by default; local connections do not require a password). If you enable LAN MCP access, any client on that network holding the Bearer token can trigger autonomous phone actions, read replies, and capture screenshots over plain HTTP on the local network.
 >    - Actual harms include **accidental message sending, unauthorized payments or orders, data deletion, unintended account or system-setting changes, prompt injection from untrusted on-screen content (messages, web pages, notifications), credential theft, and runaway actions**.
 >    - **Pausing, disconnecting, or stopping a session cannot undo actions already executed on the phone.** Server-side model/platform policies (such as OpenAI's own backend refusal rules) are outside client control and do not guarantee safety either.
 > 3. **Precautions（使用防护建议）**
 >    - Prefer a **dedicated, non-sensitive test iPhone** rather than a primary device containing banking, work, or private chats.
+>    - Prefer manual approval. Smart or automatic approval can permit unintended actions; timeout cannot undo them. Treat all on-screen instructions as untrusted. Restrict remote clients and credentials: unauthorized remote control can compromise your accounts. The MCP listener defaults to loopback, not a trusted identity; disable it when not needed. LAN HTTP is not encrypted.
 >    - **Disable sensitive notification previews** on Lock Screen / banners, supervise every session actively, and pause or stop before viewing passwords, verification codes, banking apps, or private conversations.
 >    - Restrict access to your ChatGPT account, Apple signing credentials, and DeviceHub pairing records; **never commit personal configs, tokens, certificates, pairing files, or device identifiers to Git** (keep `Config/Local.xcconfig`, `*.mobiledevicepairing`, `*.p12`, `*.mobileprovision`, and `.env` untracked).
 > 4. **Tested Device Scope（已测与未验证设备范围）**
@@ -169,6 +171,17 @@ Skydive includes an opt-in **Streamable HTTP MCP Server** (`POST /mcp`, MCP `202
 In **Settings → Phone control**, tap **Start pairing**. Wait for six digits to appear before leaving Skydive. Open iPhone **Settings → Privacy & Security → Developer Mode**, select **Skydive**, and enter the code. Keep the pairing code private.
 
 Return to Skydive and tap **Done** when the screen and touch checks finish. Future sessions reuse the saved pairing as long as the bundle ID remains the same.
+
+</details>
+
+<details>
+<summary><strong>Start away from Wi-Fi / 无 Wi-Fi 启动</strong></summary>
+
+After pairing and signing in, choose **Start without Wi-Fi** on the home screen. This prepares local capture and touch before starting a call. If your phone only has cellular data and iOS will not open a new control connection, briefly turn off cellular data in Control Center, then return to Skydive. Keep your local VPN running. If the network is ambiguous, tap **Connect locally now**. An alternative is Airplane Mode, which interrupts calls; do not use it when you need to stay reachable. VPNs that suspend their loopback when offline may not work.
+
+Once the screen is connected, restore cellular service yourself and wait for 4G/5G. Choose **Start session** to confirm sharing, or **Use local MCP control only** for connected clients without an OpenAI call. This does not make the LAN address reachable over cellular. Cancel, leaving the app or waiting two minutes ends preparation. Always restore your mobile connection, even on failure.
+
+已有配对且已登录时，首页点「无 Wi-Fi 启动」。保持 Clash Mi 等本地回环运行，暂时关闭蜂窝数据，收起控制中心；若网络识别不准，点「立即连接本机」。显示「屏幕已连接」后恢复蜂窝数据，等 4G/5G 恢复，再选择开始会话或仅本地直控。离线时回环中断的 VPN 可能不适用。取消或失败后也需手动恢复网络。
 
 </details>
 

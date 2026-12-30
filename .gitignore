@@ -24,3 +24,6 @@ xcuserdata/
 *.key
 *.pfx
 last-run.json
+.private/
+AGENTS.md
+HANDOFF*.md

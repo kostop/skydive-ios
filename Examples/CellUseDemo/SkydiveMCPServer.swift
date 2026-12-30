@@ -410,6 +410,29 @@ final class SkydiveMCPServer {
     private(set) var detectedLANIP: String?
     private(set) var directControlActive = false
     private(set) var directInputs = 0
+    private(set) var localSetupInProgress = false
+    private(set) var localSetupCancelled = false
+
+    func beginLocalSetup() -> Bool {
+        guard let model, let live, !localSetupInProgress, !startingSession,
+              !promptInFlight, !directControlActive, !directActionInFlight, !live.active,
+              !model.pairing, !model.connecting, !model.closing, !model.testing,
+              model.agentRun == nil, !model.continuedWork.pending, !model.continuedWork.running else { return false }
+        localSetupCancelled = false
+        localSetupInProgress = true
+        return true
+    }
+
+    func finishLocalSetup() {
+        localSetupInProgress = false
+    }
+
+    func usePreparedDirectControl() -> Bool {
+        guard localSetupInProgress, enabled, running, model?.readyToStream == true,
+              live?.active == false else { return false }
+        activateDirectControl()
+        return true
+    }
 
     @ObservationIgnored private let sessionID = UUID().uuidString.lowercased()
     @ObservationIgnored private var transport: MCPHTTPTransport?
@@ -602,6 +625,16 @@ final class SkydiveMCPServer {
     }
 
     private func dispatchTool(name: String, args: MCPArguments) async -> MCPToolResult {
+        if localSetupInProgress {
+            switch name {
+            case "skydive_status", "skydive_get_replies", "skydive_stop_session", "skydive_direct_disconnect":
+                break
+            case "skydive_set_switch" where args.bool("enabled") == false:
+                break
+            default:
+                return .text("Finish or cancel Start without Wi-Fi on the iPhone first.", isError: true)
+            }
+        }
         switch name {
         case "skydive_set_switch":
             return await handleSetSwitch(args: args)
@@ -701,6 +734,8 @@ final class SkydiveMCPServer {
             "lastConnectionError": account.lastConnectionError,
             "lastFailureDetail": live.lastFailureDetail,
             "phoneReady": model.phoneReady,
+            "localSetupInProgress": localSetupInProgress,
+            "localControlStage": model.localControlStage,
             "inputReady": model.inputReady,
             "backgrounded": model.backgrounded,
             "directControlActive": directControlActive,
@@ -888,6 +923,11 @@ final class SkydiveMCPServer {
     }
 
     private func stopDirectControl(releasePhone: Bool) async {
+        if releasePhone && localSetupInProgress {
+            // Keep the reservation until the cancelled sheet has released its session.
+            localSetupCancelled = true
+            return
+        }
         directIdleTask?.cancel()
         directIdleTask = nil
         directLauncher.cancelLaunch()
@@ -941,7 +981,7 @@ final class SkydiveMCPServer {
                 do { try await model.restorePhone() }
                 catch {
                     try Task.checkCancellation()
-                    throw GlideError("Could not connect to iPhone control (ensure LocalDevVPN is connected and iPhone is unlocked).")
+                    throw GlideError(await model.connectionFailureMessage(error))
                 }
                 let inputDeadline = ContinuousClock.now.advanced(by: .seconds(4))
                 while (!model.inputReady || model.latestFrame?.glideGeometry == nil) && ContinuousClock.now < inputDeadline {
@@ -963,6 +1003,11 @@ final class SkydiveMCPServer {
         guard let device = model.session, let geometry = model.latestFrame?.glideGeometry else {
             throw GlideError("iPhone control session is unavailable.")
         }
+        activateDirectControl()
+        return (model, device, geometry)
+    }
+
+    private func activateDirectControl() {
         directControlActive = true
         #if canImport(AVFoundation)
         directAudioKeepAlive.start()
@@ -970,7 +1015,6 @@ final class SkydiveMCPServer {
         SkydiveKeyboardBridge.shared.rebindIfNeeded()
         SkydiveKeyboardBridge.shared.setSessionActive(true)
         noteDirectActivity()
-        return (model, device, geometry)
     }
 
     private func deliverDirectEvent(
@@ -1537,7 +1581,7 @@ final class SkydiveMCPServer {
                     do { try await model.restorePhone() }
                     catch {
                         try Task.checkCancellation()
-                        throw GlideError("Could not connect to iPhone control (ensure LocalDevVPN is connected and iPhone is unlocked).")
+                        throw GlideError(await model.connectionFailureMessage(error))
                     }
                 }
                 let inputDeadline = ContinuousClock.now.advanced(by: .seconds(4))

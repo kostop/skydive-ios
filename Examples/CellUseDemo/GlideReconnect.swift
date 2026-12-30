@@ -4,7 +4,7 @@ import DeviceHubMedia
 import NetworkExtension
 
 enum GlideReconnectError: Error {
-    case tunnel, unavailable, choose, pairing, network, busy
+    case tunnel, unavailable, choose, pairing, network, busy, notReachable
 }
 
 @MainActor extension ProbeModel {
@@ -76,6 +76,8 @@ enum GlideReconnectError: Error {
             if requested && readyToStream { continue }
             try await Task.sleep(for:.milliseconds(40))
         }
+        // A verified device that failed to deliver its first frame is not a discovery failure.
+        if !requested { throw GlideReconnectError.notReachable }
         throw GlideReconnectError.unavailable
     }
 }

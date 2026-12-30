@@ -382,6 +382,33 @@ final class ProbeModel {
         await configureClient()
     }
 
+    /// Only report stages, never pairing material or the name of a discovered device.
+    var localControlStage: String {
+        if closing { return "closing" }
+        if readyToStream { return "ready" }
+        if hasSession { return inputReady ? "waitingForFrame" : "waitingForInput" }
+        if connecting { return "connecting" }
+        if pairing { return "pairing" }
+        return discoveryActive ? "discovering" : "idle"
+    }
+
+    func connectionFailureMessage(_ error: Error) async -> String {
+        switch error as? GlideReconnectError {
+        case .busy: return "Phone control is busy."
+        case .tunnel: return "The phone's local VPN could not start."
+        case .network: return "Could not initialize local phone control."
+        case .pairing, .choose: return "Check the saved pairing in Phone control on this iPhone."
+        case .notReachable:
+            await refreshRouteDiagnostics()
+            if routeSnapshot.events.last?.code == "invalid_tunnel_address" {
+                return "The control address is not routed through the local VPN. Check its loopback route."
+            }
+            return "No reachable paired phone. On cellular, use Start without Wi-Fi on this iPhone."
+        default:
+            return "Phone control did not deliver a fresh screen and ready input. Check Phone control on this iPhone."
+        }
+    }
+
     func refreshRouteDiagnostics() async {
         guard let routeDiagnostics else { return }
         let snapshot = await routeDiagnostics.snapshot()
