@@ -36,11 +36,11 @@ private final class DirectAudioKeepAlive {
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
-            guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1),
-                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100) else {
+            guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000) else {
                 return
             }
-            buffer.frameLength = 44_100
+            buffer.frameLength = 16_000
             if let ch = buffer.floatChannelData?[0] {
                 for i in 0..<Int(buffer.frameLength) { ch[i] = 0 }
             }

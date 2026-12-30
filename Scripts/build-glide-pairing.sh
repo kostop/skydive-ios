@@ -307,6 +307,8 @@ async fn handle_keyboard_intent_with_sink(
                         break 'probe Err(PublicFailure::new("unsupported_probe_command",
                             "png_input", false, "This runtime accepts touch, keyboard and cleanup."));
                     }
+                    last_input_at = tokio::time::Instant::now();
+                    static_frames = 0;
                     match command {
                         ControlCommand::Keyboard(intent) => {
                             if keyboard_hid.is_none() {
@@ -404,8 +406,32 @@ async fn handle_keyboard_intent_with_sink(
     stage(INPUT_TIMEOUT, orientation_state_failed(), orientation.current_orientation()).await?;
     let mut last_landscape = DhOrientation::LandscapeLeft;
     let mut previous_display: Option<DhOrientation> = None;'''),
+('''    let mut next_capture = tokio::time::Instant::now();''', '''    let mut next_capture = tokio::time::Instant::now();
+    let mut last_input_at = tokio::time::Instant::now();
+    let mut prev_frame_sig: (usize, u64) = (0, 0);
+    let mut static_frames: u32 = 0;'''),
 ('''                    if probe_orientation_matches(dimensions, &previous_orientation, &after) {
-                        if let Err(failure) = publish_probe_screenshot(emitter, screenshot, dimensions, &after) {''', '''                    if let Ok(side @ (DhOrientation::LandscapeLeft | DhOrientation::LandscapeRight)) =
+                        if let Err(failure) = publish_probe_screenshot(emitter, screenshot, dimensions, &after) {''', '''                    let frame_sig = {
+                        let len = screenshot.len();
+                        let mut hash: u64 = 0xcbf29ce484222325 ^ (len as u64);
+                        if len > 0 {
+                            let step = (len / 64).max(1);
+                            let mut idx = 0usize;
+                            while idx < len {
+                                hash ^= screenshot[idx] as u64;
+                                hash = hash.wrapping_mul(0x100000001b3);
+                                idx += step;
+                            }
+                        }
+                        (len, hash)
+                    };
+                    if frame_sig == prev_frame_sig {
+                        static_frames = static_frames.saturating_add(1);
+                    } else {
+                        prev_frame_sig = frame_sig;
+                        static_frames = 0;
+                    }
+                    if let Ok(side @ (DhOrientation::LandscapeLeft | DhOrientation::LandscapeRight)) =
                         effective_orientation(&after.orientation, &after.non_flat_orientation) {
                         last_landscape = side;
                     }
@@ -416,6 +442,16 @@ async fn handle_keyboard_intent_with_sink(
                     previous_display = display;
                     if let (true, Some(display)) = (stable, display) {
                         if let Err(failure) = publish_probe_screenshot(emitter, screenshot, dimensions, &after, display) {'''),
+('''                    next_capture = tokio::time::Instant::now() + Duration::from_millis(65);''', '''                    let capture_delay_ms = if !stable {
+                        80
+                    } else if last_input_at.elapsed() < Duration::from_millis(2500) {
+                        110
+                    } else if static_frames < 4 {
+                        220
+                    } else {
+                        500
+                    };
+                    next_capture = tokio::time::Instant::now() + Duration::from_millis(capture_delay_ms);'''),
 ('                    previous_orientation = after;\n', ''),
 ('''    after: &OrientationState,
 ) -> Result<(), PublicFailure> {

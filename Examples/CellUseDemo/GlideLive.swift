@@ -986,7 +986,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             while !Task.isCancelled {
                 signal.yield(())
                 let fast = self.map { $0.feedback.pending != nil || Date() <= $0.shareAfter } ?? false
-                do { try await Task.sleep(for:fast ? .milliseconds(50) : .milliseconds(150),clock:.continuous) } catch { return }
+                do { try await Task.sleep(for:fast ? .milliseconds(50) : .milliseconds(300),clock:.continuous) } catch { return }
             }
         }
         pump = Task {
@@ -1056,9 +1056,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     let started = ProcessInfo.processInfo.systemUptime
                     let before = transition
                     // Always submit the first new frame after input, during a drag,
-                    // or after one second of an unchanged screen.
+                    // or after three seconds of an unchanged screen.
                     let compare = feedback.pending == nil && !touching && frameTime > max(lastAction,shareAfter)
-                        && stamp.timeIntervalSince(frameTime) < 1
+                        && stamp.timeIntervalSince(frameTime) < 3
                     let pending = feedback.pending
                     let scroll = feedback.vertical ? pending : nil
                     let result = await renderer.prepare(f.image,time:stamp,compareWith:compare ? frameTime : nil,

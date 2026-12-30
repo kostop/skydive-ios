@@ -14,7 +14,7 @@ struct SkydiveBloom: View {
             if fallback {
                 SkydiveEmblem(size:size)
             } else {
-                GlassView(animated:visible && phase == .active && !reduceMotion,
+                GlassView(animated:visible && listening && phase == .active && !reduceMotion,
                           listening:listening, fallback:$fallback)
                     .frame(width:size*1.13,height:size*1.13)
             }
@@ -40,13 +40,14 @@ private struct GlassView: UIViewRepresentable {
         view.clearColor = MTLClearColorMake(0,0,0,0)
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = 15
         view.isPaused = true
         guard let device = view.device, let image = UIImage(named:"SkydiveHero")?.cgImage else {
             Task { @MainActor in fallback = true }
             return view
         }
-        view.sampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
+        let wantsMSAA = !ProcessInfo.processInfo.isLowPowerModeEnabled
+        view.sampleCount = (wantsMSAA && device.supportsTextureSampleCount(2)) ? 2 : 1
         let driver = context.coordinator
         view.delegate = driver
         driver.setup = Task {
